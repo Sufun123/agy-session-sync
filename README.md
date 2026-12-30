@@ -30,6 +30,8 @@
 
 ---
 
+<img width="3106" height="1638" alt="image" src="https://github.com/user-attachments/assets/ba8bb86e-4687-4d8c-8d49-8db4806333d7" />
+
 ## 环境要求
 
 - **OxideTerm**：`>= 2.6.0, < 3.0.0`（已实测 `2.6.0` Windows x86-64）
