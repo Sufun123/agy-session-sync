@@ -3,11 +3,12 @@
 "use strict";
 
 /**
- * OxideTerm Native process plugin entrypoint for AGY Session Sync (v1.3.0).
+ * OxideTerm Native process plugin entrypoint for AGY Session Sync (v1.4.0).
  * Protocol: newline-delimited JSON envelopes (protocolVersion: 1) over stdin/stdout.
  * All diagnostics go strictly to stderr (sanitized); stdout is reserved for protocol frames.
  */
 
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const readline = require("node:readline");
@@ -24,10 +25,15 @@ const {
   sanitizeErrorMessage,
 } = require("../lib/config");
 const { listLocalConversations } = require("../lib/antigravity");
-const { checkNativeSqliteSupport } = require("../lib/native_db");
+const {
+  checkNativeSqliteSupport,
+  findIncompleteJournals,
+  recoverJournal,
+} = require("../lib/native_db");
 const { copyToClipboard, openLocalFolder } = require("../lib/ssh");
 const { formatBytes } = require("../lib/transcript");
 const {
+  sha256Buffer,
   buildConversationBundle,
   buildNativeBundleFile,
   probeRemote,
@@ -170,7 +176,6 @@ const state = {
     includeUploads: true,
     includeRawTranscript: false,
     includeWorkspaceDocs: false,
-    allowOverwrite: false,
     autoPrompt: true,
     addPrefix: false,
     prefixText: "[迁入]",
@@ -181,6 +186,12 @@ const state = {
     mergedPrefixText: "[已合并]",
     pullMirrorToOriginBrain: true,
   },
+  // P3: overwrite consent is strictly scoped to a single (direction, targetKey, convId, mode).
+  overwriteConsent: null,
+  // P4: frozen confirmed send artifact; send reuses the exact previewed bytes.
+  pendingSend: null,
+  // P1: incomplete native migration journals discovered locally.
+  incompleteJournals: [],
   localConvs: [],
   localError: "",
   localSearch: "",
@@ -217,6 +228,88 @@ function setNotice(tone, label, description = "") {
   };
 }
 
+function clearPendingSend(reason = "") {
+  if (state.pendingSend?.tmpDir) {
+    try {
+      fs.rmSync(state.pendingSend.tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+  const had = Boolean(state.pendingSend);
+  state.pendingSend = null;
+  if (had && reason) {
+    state.sendSummaryMd = reason;
+  }
+}
+
+function clearOverwriteConsent() {
+  state.overwriteConsent = null;
+}
+
+function currentHostTargetKey() {
+  const host = state.getSelectedHost();
+  return host ? makeTargetKey(host) : "";
+}
+
+function currentMode() {
+  return state.nativeSupported === false && state.opts.transferMode === "native"
+    ? "handover_summary"
+    : state.opts.transferMode || "handover_summary";
+}
+
+function isOverwriteAllowed(direction, targetKey, convId, mode) {
+  const c = state.overwriteConsent;
+  if (!c || !targetKey || !convId) return false;
+  return (
+    c.direction === direction &&
+    c.targetKey === targetKey &&
+    c.convId === String(convId).toLowerCase() &&
+    c.mode === mode
+  );
+}
+
+function computeSendFingerprint(conv, host, mode) {
+  const targetKey = host ? makeTargetKey(host) : "";
+  const convId = conv ? String(conv.id).toLowerCase() : "";
+  const raw = JSON.stringify({
+    targetKey,
+    convId,
+    mode,
+    fullMode: mode === "handover_full",
+    includeArtifacts: state.opts.includeArtifacts !== false,
+    includeUploads: state.opts.includeUploads !== false,
+    includeRawTranscript: Boolean(state.opts.includeRawTranscript),
+    includeWorkspaceDocs: Boolean(state.opts.includeWorkspaceDocs),
+    autoPrompt: state.opts.autoPrompt !== false,
+    addPrefix: Boolean(state.opts.addPrefix),
+    prefixText: String(state.opts.prefixText || "[迁入]"),
+    model: String(state.settings.model || "flash"),
+    maxFileMb: Number(state.settings.maxFileMb || 30),
+    maxTotalMb: Number(state.settings.maxTotalMb || 200),
+    maxFiles: Number(state.settings.maxFiles || 500),
+    maxInlineChars: Number(state.settings.maxInlineChars || 12000),
+    allowedWorkspaceRoots: String(state.settings.allowedWorkspaceRoots || ""),
+  });
+  return crypto.createHash("sha256").update(raw, "utf8").digest("hex");
+}
+
+function isPendingSendValid() {
+  const ps = state.pendingSend;
+  const conv = state.localConvs.find((c) => c.id === state.selectedLocalId);
+  const host = state.getSelectedHost();
+  if (!ps || !conv || !host) return false;
+  return ps.optsFingerprint === computeSendFingerprint(conv, host, currentMode());
+}
+
+function refreshIncompleteJournals() {
+  try {
+    state.incompleteJournals = findIncompleteJournals(getAgyRoot());
+  } catch {
+    state.incompleteJournals = [];
+  }
+}
+
 function clearHostScopedState() {
   state.probeState = "idle";
   state.remoteFetchSeq += 1;
@@ -228,6 +321,8 @@ function clearHostScopedState() {
   state.sendSummaryMd = "";
   state.pendingHandover = null;
   state.lastDeltaText = "";
+  clearPendingSend();
+  clearOverwriteConsent();
 }
 
 function publishUI() {
@@ -276,6 +371,8 @@ function cancelActiveOperation(reason = "已取消传输并清理临时文件") 
     }
   }
   activeOp = null;
+  clearPendingSend();
+  clearOverwriteConsent();
   state.busy = false;
   state.busyAction = "";
   state.progressValue = 0;
@@ -405,6 +502,7 @@ async function discoverHosts() {
 
 async function refreshLocalConvs() {
   state.registry = loadRegistry();
+  refreshIncompleteJournals();
   const host = state.getSelectedHost();
   const targetKey = makeTargetKey(host);
   try {
@@ -593,6 +691,7 @@ async function handleUiEvent(ev) {
   }
   if (controlId === "active_view" && type === "change") {
     state.activeView = String(value || "send");
+    clearOverwriteConsent();
     publishUI();
     if (state.activeView === "pull") {
       maybeAutoLoadRemote();
@@ -629,10 +728,12 @@ async function handleUiEvent(ev) {
     }
     if (controlId === "opt_prefix_text_send" || controlId === "opt_prefix_text_pull") {
       state.opts.prefixText = String(value || "");
+      if (controlId === "opt_prefix_text_send") clearPendingSend("前缀已变更，原发送预览已失效，请重新预览。");
       return { handled: true };
     }
     if (controlId === "opt_merged_prefix_text") {
       state.opts.mergedPrefixText = String(value || "");
+      state.pendingHandover = null;
       return { handled: true };
     }
   }
@@ -640,6 +741,8 @@ async function handleUiEvent(ev) {
   if (type === "change") {
     if (controlId === "local_conv_table") {
       state.selectedLocalId = String(value || "");
+      clearPendingSend();
+      clearOverwriteConsent();
       state.sendSummaryMd = "";
       publishUI();
       return { handled: true };
@@ -648,6 +751,7 @@ async function handleUiEvent(ev) {
       state.selectedRemoteId = String(value || "");
       state.pullSummaryMd = "";
       state.pendingHandover = null;
+      clearOverwriteConsent();
       publishUI();
       return { handled: true };
     }
@@ -665,6 +769,8 @@ async function handleUiEvent(ev) {
         state.opts.transferMode = ["native", "handover_full", "handover_summary"].includes(m) ? m : "handover_summary";
       }
       state.opts.fullMode = state.opts.transferMode === "handover_full";
+      clearPendingSend();
+      clearOverwriteConsent();
       state.sendSummaryMd = "";
       state.pullSummaryMd = "";
       state.pendingHandover = null;
@@ -672,23 +778,41 @@ async function handleUiEvent(ev) {
       return { handled: true };
     }
 
+    if (controlId === "opt_allow_overwrite" || controlId === "opt_allow_overwrite_pull") {
+      const isSend = controlId === "opt_allow_overwrite";
+      const tk = currentHostTargetKey();
+      const cid = isSend ? state.selectedLocalId : state.selectedRemoteId;
+      const mode = currentMode();
+      if (Boolean(value) && tk && cid) {
+        state.overwriteConsent = {
+          direction: isSend ? "send" : "pull",
+          targetKey: tk,
+          convId: String(cid).toLowerCase(),
+          mode,
+        };
+      } else {
+        clearOverwriteConsent();
+      }
+      publishUI();
+      return { handled: true };
+    }
+
+    const invalidateSend = () => clearPendingSend("发送选项已变更，原预览确认已失效，请重新预览。");
     const boolMap = {
-      opt_artifacts: () => (state.opts.includeArtifacts = Boolean(value)),
-      opt_artifacts_pull: () => (state.opts.includeArtifacts = Boolean(value)),
-      opt_uploads: () => (state.opts.includeUploads = Boolean(value)),
-      opt_uploads_pull: () => (state.opts.includeUploads = Boolean(value)),
-      opt_raw_transcript: () => (state.opts.includeRawTranscript = Boolean(value)),
-      opt_raw_transcript_pull: () => (state.opts.includeRawTranscript = Boolean(value)),
-      opt_ws_docs: () => (state.opts.includeWorkspaceDocs = Boolean(value)),
-      opt_ws_docs_pull: () => (state.opts.includeWorkspaceDocs = Boolean(value)),
-      opt_allow_overwrite: () => (state.opts.allowOverwrite = Boolean(value)),
-      opt_allow_overwrite_pull: () => (state.opts.allowOverwrite = Boolean(value)),
-      opt_auto_prompt: () => (state.opts.autoPrompt = Boolean(value)),
-      opt_add_prefix: () => (state.opts.addPrefix = Boolean(value)),
-      opt_pull_native_prefix: () => (state.opts.pullAddNativePrefix = Boolean(value)),
-      opt_pull_incr: () => (state.opts.pullIncrementalOnly = Boolean(value)),
-      opt_pull_prefix: () => (state.opts.pullAddMergedPrefix = Boolean(value)),
-      opt_pull_mirror: () => (state.opts.pullMirrorToOriginBrain = Boolean(value)),
+      opt_artifacts: () => { state.opts.includeArtifacts = Boolean(value); invalidateSend(); },
+      opt_artifacts_pull: () => { state.opts.includeArtifacts = Boolean(value); state.pendingHandover = null; },
+      opt_uploads: () => { state.opts.includeUploads = Boolean(value); invalidateSend(); },
+      opt_uploads_pull: () => { state.opts.includeUploads = Boolean(value); state.pendingHandover = null; },
+      opt_raw_transcript: () => { state.opts.includeRawTranscript = Boolean(value); invalidateSend(); },
+      opt_raw_transcript_pull: () => { state.opts.includeRawTranscript = Boolean(value); state.pendingHandover = null; },
+      opt_ws_docs: () => { state.opts.includeWorkspaceDocs = Boolean(value); invalidateSend(); },
+      opt_ws_docs_pull: () => { state.opts.includeWorkspaceDocs = Boolean(value); state.pendingHandover = null; },
+      opt_auto_prompt: () => { state.opts.autoPrompt = Boolean(value); invalidateSend(); },
+      opt_add_prefix: () => { state.opts.addPrefix = Boolean(value); invalidateSend(); },
+      opt_pull_native_prefix: () => { state.opts.pullAddNativePrefix = Boolean(value); },
+      opt_pull_incr: () => { state.opts.pullIncrementalOnly = Boolean(value); state.pendingHandover = null; },
+      opt_pull_prefix: () => { state.opts.pullAddMergedPrefix = Boolean(value); state.pendingHandover = null; },
+      opt_pull_mirror: () => { state.opts.pullMirrorToOriginBrain = Boolean(value); state.pendingHandover = null; },
     };
     if (boolMap[controlId]) {
       boolMap[controlId]();
@@ -739,11 +863,14 @@ async function handleUiEvent(ev) {
     } else if (controlId === "btn_preview_local") {
       const conv = state.localConvs.find((c) => c.id === state.selectedLocalId);
       const host = state.getSelectedHost();
-      if (!conv) return { handled: true };
-      const mode = state.opts.transferMode;
-      startBusy("preview", "正在生成发送清单预览...", async (onProgress, _e, isC) => {
-        onProgress(35, `正在统计「${conv.title}」...`);
-        const hostLabel = host ? (host.source === "ssh-config" ? host.alias : `${host.user ? host.user + "@" : ""}${host.host}:${host.port}`) : "未选择";
+      if (!conv || !host) return { handled: true };
+      const mode = currentMode();
+      const targetKey = makeTargetKey(host);
+      const fingerprint = computeSendFingerprint(conv, host, mode);
+      clearPendingSend();
+      startBusy("preview", "正在生成并冻结发送包预览...", async (onProgress, _e, isC) => {
+        onProgress(35, `正在统计并打包「${conv.title}」...`);
+        const hostLabel = host.source === "ssh-config" ? host.alias : `${host.user ? host.user + "@" : ""}${host.host}:${host.port}`;
         if (mode === "native") {
           const pack = await buildNativeBundleFile(conv, {
             ...state.opts,
@@ -752,23 +879,30 @@ async function handleUiEvent(ev) {
             maxFiles: state.settings.maxFiles,
             allowedWorkspaceRoots: state.settings.allowedWorkspaceRoots,
           });
-          try {
-            if (isC()) return;
-            const mf = pack.manifest;
-            const shown = mf.file_list.slice(0, 25).map((f) => `- \`${f.arc}\` (${formatBytes(f.size)})`).join("\n");
-            const more = mf.file_list.length > 25 ? `\n- …其余 ${mf.file_list.length - 25} 个文件` : "";
-            state.sendSummaryMd =
-              `**原生完整对话发送预览（未发送）**\n` +
-              `- 目标主机：\`${hostLabel}\`（新建独立 OpenSSH 连接）\n` +
-              `- 标题：${mf.display_title || mf.title}\n` +
-              `- 总计：${mf.file_count} 个文件 · 展开 \`${formatBytes(mf.total_bytes)}\` · 压缩包 \`${formatBytes(pack.bundleSize)}\`\n` +
-              `- 数据库：\`${formatBytes(mf.db_size)}\`（${mf.step_count} steps）\n` +
-              (pack.warnings.length ? `- 提醒：${pack.warnings.join("；")}\n` : "") +
-              `\n**最终文件清单：**\n${shown}${more}\n`;
-            setNotice("info", "原生发送预览完成");
-          } finally {
+          if (isC()) {
             fs.rmSync(pack.tmpDir, { recursive: true, force: true });
+            return;
           }
+          state.pendingSend = {
+            direction: "send",
+            targetKey,
+            hostLabel,
+            convId: String(conv.id).toLowerCase(),
+            convTitle: conv.title,
+            mode,
+            optsFingerprint: fingerprint,
+            tmpDir: pack.tmpDir,
+            gzPath: pack.gzPath,
+            gzBuf: null,
+            bundleSize: pack.bundleSize,
+            bundleSha256: pack.bundleSha256,
+            manifest: pack.manifest,
+            warnings: pack.warnings || [],
+            fileListPage: 0,
+            fileListShowAll: false,
+          };
+          state.sendSummaryMd = "";
+          setNotice("info", "原生发送包已冻结，等待确认发送", `sha256:${pack.bundleSha256.slice(0, 12)}… · ${pack.manifest.file_count} 个文件`);
         } else {
           const { gzBuf, manifest: mf, warnings } = buildConversationBundle(conv, {
             ...state.opts,
@@ -781,72 +915,131 @@ async function handleUiEvent(ev) {
             allowedWorkspaceRoots: state.settings.allowedWorkspaceRoots,
           });
           if (isC()) return;
-          const shown = mf.file_list.slice(0, 25).map((f) => `- \`${f.arc}\` (${formatBytes(f.size)})`).join("\n");
-          const more = mf.file_list.length > 25 ? `\n- …其余 ${mf.file_list.length - 25} 个文件` : "";
-          state.sendSummaryMd =
-            `**交接续聊发送预览（未发送，${mf.full_mode ? "完整日志" : "精简摘要"}）**\n` +
-            `- 目标主机：\`${hostLabel}\`（新建独立 OpenSSH 连接）\n` +
-            `- 标题：${mf.remote_title}\n` +
-            `- 总计：${mf.file_count} 个文件 · 展开 \`${formatBytes(mf.total_payload_bytes)}\` · 压缩包 \`${formatBytes(gzBuf.length)}\`\n` +
-            `- 用户轮次：${mf.turn_count} · 原始 JSONL：${mf.include_raw_transcript ? "包含" : "不含"}\n` +
-            (warnings.length ? `- 提醒：${warnings.join("；")}\n` : "") +
-            `\n**最终文件清单：**\n${shown}${more}\n`;
-          setNotice("info", "打包预览完成");
+          const bundleSha256 = sha256Buffer(gzBuf);
+          state.pendingSend = {
+            direction: "send",
+            targetKey,
+            hostLabel,
+            convId: String(conv.id).toLowerCase(),
+            convTitle: conv.title,
+            mode,
+            optsFingerprint: fingerprint,
+            tmpDir: "",
+            gzPath: "",
+            gzBuf,
+            bundleSize: gzBuf.length,
+            bundleSha256,
+            manifest: mf,
+            warnings: warnings || [],
+            fileListPage: 0,
+            fileListShowAll: false,
+          };
+          state.sendSummaryMd = "";
+          setNotice("info", "交接发送包已冻结，等待确认发送", `sha256:${bundleSha256.slice(0, 12)}… · ${mf.file_count} 个文件`);
         }
-      }, "正在预览发送清单...");
+      }, "正在预览并冻结发送包...");
+    } else if (controlId === "btn_send_list_prev" && state.pendingSend) {
+      state.pendingSend.fileListPage = Math.max(0, (state.pendingSend.fileListPage || 0) - 1);
+      publishUI();
+    } else if (controlId === "btn_send_list_next" && state.pendingSend) {
+      const total = (state.pendingSend.manifest.file_list || []).length;
+      const maxPage = Math.max(0, Math.ceil(total / 25) - 1);
+      state.pendingSend.fileListPage = Math.min(maxPage, (state.pendingSend.fileListPage || 0) + 1);
+      publishUI();
+    } else if (controlId === "btn_send_list_toggle_all" && state.pendingSend) {
+      state.pendingSend.fileListShowAll = !state.pendingSend.fileListShowAll;
+      publishUI();
+    } else if (controlId === "btn_clear_send_preview") {
+      clearPendingSend();
+      clearOverwriteConsent();
+      setNotice("info", "已取消发送预览并清理临时包");
+      publishUI();
     } else if (controlId === "btn_send_conv") {
       const conv = state.localConvs.find((c) => c.id === state.selectedLocalId);
-      if (!conv) return { handled: true };
-      const mode = state.opts.transferMode;
+      const host = state.getSelectedHost();
+      if (!conv || !host) return { handled: true };
+      const mode = currentMode();
+      const targetKey = makeTargetKey(host);
+      if (!isPendingSendValid()) {
+        clearPendingSend("请先点击「打包预览」，确认完整清单后再发送（目标/选项变更后原预览已失效）。");
+        setNotice("warning", "请先打包预览并确认发送内容");
+        publishUI();
+        return { handled: true };
+      }
+      const frozen = state.pendingSend;
+      const allowOverwrite = isOverwriteAllowed("send", targetKey, conv.id, mode);
+      state.pendingSend = null;
+      clearOverwriteConsent();
       startBusy(
         "send",
         `发送中：${conv.title}`,
         async (onProgress, extra, isC) => {
-          if (mode === "native") {
-            const res = await sendNativeConversationRemote(conv, state.getSelectedHost(), state.opts, state.settings, addLog, onProgress, extra);
-            if (isC()) return;
-            state.sendSummaryMd = res.staged_only
-              ? `**原生包已安全暂存远端（未修改运行中数据）**\n` +
-                `- 原因：${res.stage_reason}\n` +
-                `- 会话标题：${res.remote_title}（\`${res.remote_conversation_id}\`）\n` +
-                `- 暂存目录：\`${res.stage_dir}\`\n` +
-                `- 离线应用脚本：\`${res.apply_script}\`\n` +
-                `\n请先完全退出远端 Antigravity 与 \`language_server\`，再执行 \`python3 ${res.apply_script}\` 完成校验、备份与安全应用（同步映射将在应用完成后更新）。`
-              : `**原生完整对话已安全写入远端**\n` +
-                `- 会话标题：${res.remote_title}（\`${res.remote_conversation_id}\`）\n` +
-                `- 备份目录：\`${res.backup_dir}\`\n` +
-                (res.remapped_project ? "- 跨系统映射：已归入 `outside-of-project`\n" : "");
-            onProgress(92, "正在刷新会话列表...");
-            await refreshLocalConvs();
-            setNotice(res.staged_only ? "warning" : "success", res.staged_only ? "远端正在运行，已安全暂存" : "发送完成（原生完整对话）");
-            safeNotify("发送结果", res.staged_only ? "已暂存远端，正式数据未动" : `${res.remote_title} 已写入`, res.staged_only ? "info" : "success");
-          } else {
-            const res = await sendConversationRemote(
-              conv,
-              state.getSelectedHost(),
-              { ...state.opts, fullMode: mode === "handover_full" },
-              state.settings,
-              addLog,
-              onProgress,
-              extra,
-            );
-            if (isC()) return;
-            state.sendSummaryMd =
-              `**发送成功（交接新建模式）**\n` +
-              `- 远端会话标题：${res.remote_title}\n` +
-              `- 远端会话 ID：\`${res.remote_conversation_id}\`\n` +
-              `- 远端文件目录：\`${res.remote_dir}\`\n` +
-              `- 传输大小：\`${formatBytes(res.bundleSize)}\`（${res.extracted_files} 个文件）\n` +
-              (res.warnings?.length ? `- 提醒：${res.warnings.join("；")}\n` : "");
-            if (res.handover_prompt) {
-              state.lastDeltaText = res.handover_prompt;
-              state.sendSummaryMd += "\n已关闭自动发送交接消息；如需手动粘贴，可点击拉回页「复制增量」或直接查看远端文件。";
+          try {
+            if (mode === "native") {
+              const res = await sendNativeConversationRemote(
+                conv,
+                host,
+                { ...state.opts, allowOverwrite, preparedPack: frozen },
+                state.settings,
+                addLog,
+                onProgress,
+                extra,
+              );
+              if (isC()) return;
+              state.sendSummaryMd = res.staged_only
+                ? `**原生包已安全暂存远端（未修改运行中数据）**\n` +
+                  `- 原因：${res.stage_reason}\n` +
+                  `- 会话标题：${res.remote_title}（\`${res.remote_conversation_id}\`）\n` +
+                  `- 已发送包校验：\`sha256:${frozen.bundleSha256}\`\n` +
+                  `- 暂存目录：\`${res.stage_dir}\`\n` +
+                  `- 离线应用脚本：\`${res.apply_script}\`\n` +
+                  `\n请先完全退出远端 Antigravity 与 \`language_server\`，再执行 \`python3 ${res.apply_script}\` 完成校验、备份与安全应用（同步映射将在应用完成后更新）。`
+                : `**原生完整对话已安全写入远端**\n` +
+                  `- 会话标题：${res.remote_title}（\`${res.remote_conversation_id}\`）\n` +
+                  `- 已发送包校验：\`sha256:${frozen.bundleSha256}\`\n` +
+                  `- 备份目录：\`${res.backup_dir}\`\n` +
+                  (res.remapped_project ? "- 跨系统映射：已归入 `outside-of-project`\n" : "");
+              onProgress(92, "正在刷新会话列表...");
+              await refreshLocalConvs();
+              setNotice(res.staged_only ? "warning" : "success", res.staged_only ? "远端正在运行，已安全暂存" : "发送完成（原生完整对话）");
+              safeNotify("发送结果", res.staged_only ? "已暂存远端，正式数据未动" : `${res.remote_title} 已写入`, res.staged_only ? "info" : "success");
+            } else {
+              const res = await sendConversationRemote(
+                conv,
+                host,
+                { ...state.opts, fullMode: mode === "handover_full", preparedBundle: frozen },
+                state.settings,
+                addLog,
+                onProgress,
+                extra,
+              );
+              if (isC()) return;
+              state.sendSummaryMd =
+                `**发送成功（交接新建模式）**\n` +
+                `- 远端会话标题：${res.remote_title}\n` +
+                `- 远端会话 ID：\`${res.remote_conversation_id}\`\n` +
+                `- 已发送包校验：\`sha256:${frozen.bundleSha256}\`\n` +
+                `- 远端文件目录：\`${res.remote_dir}\`\n` +
+                `- 传输大小：\`${formatBytes(res.bundleSize)}\`（${res.extracted_files} 个文件）\n` +
+                (res.warnings?.length ? `- 提醒：${res.warnings.join("；")}\n` : "");
+              if (res.handover_prompt) {
+                state.lastDeltaText = res.handover_prompt;
+                state.sendSummaryMd += "\n已关闭自动发送交接消息；如需手动粘贴，可点击拉回页「复制增量」或直接查看远端文件。";
+              }
+              onProgress(92, "正在刷新会话列表...");
+              await refreshLocalConvs();
+              await doRefreshRemote({ silent: true }, extra, isC);
+              setNotice("success", "发送完成", `ID: ${String(res.remote_conversation_id).slice(0, 8)}`);
+              safeNotify("发送成功", `${res.remote_title} 已创建`, "success");
             }
-            onProgress(92, "正在刷新会话列表...");
-            await refreshLocalConvs();
-            await doRefreshRemote({ silent: true }, extra, isC);
-            setNotice("success", "发送完成", `ID: ${String(res.remote_conversation_id).slice(0, 8)}`);
-            safeNotify("发送成功", `${res.remote_title} 已创建`, "success");
+          } finally {
+            if (frozen.tmpDir) {
+              try {
+                fs.rmSync(frozen.tmpDir, { recursive: true, force: true });
+              } catch {
+                // ignore
+              }
+            }
           }
         },
         `正在发送「${conv.title}」...`,
@@ -921,15 +1114,27 @@ async function handleUiEvent(ev) {
       );
     } else if (controlId === "btn_pull_merge") {
       const rc = state.remoteConvs.find((c) => c.id === state.selectedRemoteId);
-      if (!rc) return { handled: true };
-      const mode = state.opts.transferMode;
+      const host = state.getSelectedHost();
+      if (!rc || !host) return { handled: true };
+      const mode = currentMode();
+      const targetKey = makeTargetKey(host);
+      const allowOverwrite = isOverwriteAllowed("pull", targetKey, rc.id, mode);
+      clearOverwriteConsent();
       state.pendingHandover = null;
       startBusy(
         "pull",
         `拉回中：${rc.title}`,
         async (onProgress, extra, isC) => {
           if (mode === "native") {
-            const res = await pullNativeConversationRemote(rc, state.getSelectedHost(), state.opts, state.settings, addLog, onProgress, extra);
+            const res = await pullNativeConversationRemote(
+              rc,
+              host,
+              { ...state.opts, allowOverwrite },
+              state.settings,
+              addLog,
+              onProgress,
+              extra,
+            );
             if (isC()) return;
             state.pullSummaryMd = res.staged_only
               ? `**原生完整对话已安全暂存（正式数据未动）**\n` +
@@ -980,11 +1185,24 @@ async function handleUiEvent(ev) {
         },
         `正在拉回「${rc.title}」...`,
       );
+    } else if (controlId === "btn_handover_prev" && state.pendingHandover) {
+      state.pendingHandover.page = Math.max(0, (state.pendingHandover.page || 0) - 1);
+      publishUI();
+    } else if (controlId === "btn_handover_next" && state.pendingHandover) {
+      const total = String(state.pendingHandover.prompt_text || "").length;
+      const psize = Number(state.pendingHandover.page_size || 2000);
+      const maxPage = Math.max(0, Math.ceil(total / psize) - 1);
+      state.pendingHandover.page = Math.min(maxPage, (state.pendingHandover.page || 0) + 1);
+      publishUI();
+    } else if (controlId === "btn_handover_toggle_full" && state.pendingHandover) {
+      state.pendingHandover.show_full = !state.pendingHandover.show_full;
+      publishUI();
     } else if (controlId === "btn_confirm_handover") {
       const pending = state.pendingHandover;
       if (!pending) return { handled: true };
+      const expectedCtx = { targetKey: currentHostTargetKey(), remoteId: state.selectedRemoteId };
       startBusy("commit_handover", "正在创建本机续聊并提交...", async (_p, _e, isC) => {
-        const res = await commitPendingHandover(pending);
+        const res = await commitPendingHandover(pending, expectedCtx);
         if (isC()) return;
         state.pendingHandover = null;
         state.pullSummaryMd += `\n\n**已确认并创建本机续聊**：${res.new_local_title}（\`${res.new_local_id.slice(0, 8)}\`）`;
@@ -996,6 +1214,20 @@ async function handleUiEvent(ev) {
       state.pendingHandover = null;
       setNotice("info", "已取消提交给模型，本地下载的合并文件已保留");
       publishUI();
+    } else if (controlId === "btn_recover_journal") {
+      refreshIncompleteJournals();
+      const target = state.incompleteJournals[0];
+      if (!target) {
+        setNotice("info", "没有待恢复的未完成迁移");
+        publishUI();
+        return { handled: true };
+      }
+      startBusy("recover", "正在安全校验并回滚未完成迁移...", async () => {
+        const res = recoverJournal(target.journalPath, { agyRoot: getAgyRoot() });
+        refreshIncompleteJournals();
+        setNotice("success", "已回滚未完成迁移", `会话 ${String(res.conversationId || "").slice(0, 8)} 已恢复`);
+        addLog(`[恢复成功] 已回滚 ${target.journalPath}`);
+      });
     } else if (controlId === "btn_copy_delta") {
       if (state.lastDeltaText) {
         const ok = await copyToClipboard(state.lastDeltaText);
@@ -1043,8 +1275,11 @@ async function handleRequest(envelope) {
       allowedHostApis = new Set(Array.isArray(perms) ? perms : []);
       await loadPluginSettings();
       await discoverHosts();
+      refreshIncompleteJournals();
       if (!state.nativeSupported) {
         setNotice("warning", "原生完整迁移已禁用", state.nativeUnsupportedReason);
+      } else if (state.incompleteJournals.length > 0) {
+        setNotice("warning", `检测到 ${state.incompleteJournals.length} 条未完成的原生迁移`, "请切换到「拉回合并」点击「恢复未完成迁移」或在退出客户端后执行回滚。");
       }
       publishUI();
       writeFrame({ type: "runtimeReady" });

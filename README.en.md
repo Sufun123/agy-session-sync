@@ -28,13 +28,15 @@ Rendered natively via OxideTerm's GPUI engine with zero third-party npm dependen
    - Snapshots source DBs safely via SQLite's online backup API (`backup()`).
    - Verifies archive checksums, truncation/EOF integrity, duplicate paths, quotas (`maxFileMb`, `maxTotalMb`, `maxFiles`), `PRAGMA integrity_check`, required tables, and `trajectory_meta.cascade_id === expected_id`.
    - Always extracts into a migration-exclusive staging dir (`~/.gemini/antigravity/pending_native_sync/`).
-   - Commits **only** when the target Antigravity client and background `language_server` are confirmed stopped and files allow exclusive access (using `ps` + `fcntl.flock` on Linux); otherwise live DB, `-wal`/`-shm`, summaries, proto cache, annotations, brain, and sync progress remain completely untouched.
-   - Backs up all overwritten files with a `journal.json` and rolls back automatically on failure. Generated offline apply scripts perform the exact same checks and support `--rollback`.
-   - Requires explicit overwrite confirmation when the target already has the same conversation ID. Supports optional custom title prefix (`[迁入]`).
+   - Commits **only** when the target Antigravity client and background `language_server` are confirmed stopped with exclusive access held across the entire check→backup→commit/rollback critical section (cross-process `.agy_session_sync.lock`, Windows `CreateFileW(dwShareMode=0)` / Linux `fcntl.flock` + `/proc/*/fd` scan, SQLite `BEGIN EXCLUSIVE`, and pre-step stop re-checks); otherwise live DB, `-wal`/`-shm`, summaries, proto cache, annotations, brain, and sync progress remain untouched.
+   - **Write-ahead durable journal (`v2`)**: atomically persists (`fsync` + `rename`/`os.replace`) `journal.json` (`state: "intent"` → `"done"`, with backup `orig_sha256` verification) **before** each mutation. Hard-kill recovery detects incomplete journals, blocks new commits until rolled back, and reports missing/corrupted backups explicitly (`rollback_failed`).
+   - Offline apply and `--rollback` scripts enforce the exact same stop, lock, exclusivity, and backup checks, and refuse to apply if target files changed since staging (unless `--confirm-target-changed` is passed).
+   - Overwrite consent is strictly scoped to a single `(direction, targetKey, full_uuid, mode)` and resets on target/mode/view change, cancel, or completion. Supports optional custom title prefix (`[迁入]`).
 2. **No-Restart Handover Mode (strict scope + confirmation)**
    - Independent toggles for `includeArtifacts`, `includeUploads`, `includeRawTranscript` (default `false`), and `includeWorkspaceDocs` (default `false`, verified via `realpath` strictly inside `allowedWorkspaceRoots` / `remoteAllowedWorkspaceRoots`).
    - Strict `maxFileMb`, `maxTotalMb`, and `maxFiles` limits enforced bidirectionally (no silent 500 MB overrides).
-   - Splits receive from submit: pulled handover content is verified and previewed before submitting to `CreateConversation`, and clipboard writes occur only when clicking the explicit copy button.
+   - **WYSIWYG preview & frozen payload**: sending requires previewing first, freezing the exact archive (`sha256`) with a paginated/expandable full file list; changing host, conversation, mode, or any option invalidates the preview. Sending reuses those exact frozen bytes. Handover pull lets you page through or expand the **entire** prompt text before confirming (verifying host, remote ID, and `prompt_sha256`). Clipboard writes occur only when clicking the explicit copy button.
+   - **SSH receive stream integrity**: `stream.pipeline` waits for both clean process exit and full `outStream` flush/finish; slow writes never truncate, and final-chunk write errors or cancellations abort and delete temporary files before import.
 3. **Host + Full-UUID Binding & Security**
    - Registry v2 binds mappings and incremental progress to `(target_key, full_uuid)`. Short IDs and matching titles are treated strictly as unconfirmed candidates.
    - Switching/refreshing hosts clears stale lists, previews, and pending handovers. Legacy v1 records stay isolated under `legacy_mappings`.
@@ -60,7 +62,7 @@ Rendered natively via OxideTerm's GPUI engine with zero third-party npm dependen
 
 > **Note**: OxideTerm `2.6.0` (and upstream `main` at the time of checking) has a self-lock bug in **Import local plugin** that leaves the UI spinning on `Installing AGY 会话互传` forever (see [Known issue](#known-issue-import-local-plugin-hangs-on-installing) below). Use manual directory extraction instead:
 
-1. Download the platform ZIP from [GitHub Releases](https://github.com/Sufun123/agy-session-sync/releases) **Assets** (e.g., `agy-session-sync-1.3.0-x86_64-pc-windows-msvc.zip`).
+1. Download the platform ZIP from [GitHub Releases](https://github.com/Sufun123/agy-session-sync/releases) **Assets** (e.g., `agy-session-sync-1.4.0-x86_64-pc-windows-msvc.zip`).
 2. Fully close **OxideTerm**.
 3. **Extract** the ZIP into the `com.agy.session-sync` subfolder inside OxideTerm's active plugins directory (you can click **Open Directory** in Plugin Manager to confirm the exact path):
    - **Windows**: `%APPDATA%\OxideTerm\plugins\com.agy.session-sync\` (entry: `bin/plugin.cmd`; note that OxideTerm's empty-state placeholder displays `~/.oxideterm/plugins/`, whereas Windows actually scans `%APPDATA%\OxideTerm\plugins\` next to `settings.json`).
@@ -75,7 +77,7 @@ Rendered natively via OxideTerm's GPUI engine with zero third-party npm dependen
 ### Known Issue: "Import local plugin" hangs on "Installing"
 
 - **Symptom**: On OxideTerm `2.6.0` (Windows), confirming a valid ZIP via **Plugin Manager → Import local plugin** leaves the spinner stuck on `正在安装 AGY 会话互传` indefinitely, while `%APPDATA%\OxideTerm\plugins\` remains empty with no extraction error in `oxideterm-native.log`.
-- **Root cause (OxideTerm host bug, not a corrupted package)**: Verified against `AnalyseDeCircuit/oxideterm` `v2.6.0` and `main`:
+- **Root cause (OxideTerm host bug, not a corrupted package)**: Confirmed in [OxideTerm #1080](https://github.com/AnalyseDeCircuit/oxideterm/issues/1080) and fixed upstream on `main` in [`69f183f`](https://github.com/AnalyseDeCircuit/oxideterm/commit/69f183ffea29abb9ddbcdbc740a89ff3d5b1d115) (awaiting next release):
   1. `confirm_native_plugin_local_install` (`crates/app/oxideterm-gpui-app/src/workspace/plugin_manager/operations.rs`) sets `manager.active_install = Some(...)` **before** calling `start_local_package_install`.
   2. `start_local_package_install` (`crates/plugin/oxideterm-gpui-plugins/src/plugin_entity/install.rs`) immediately checks `self.manager_operation_in_flight()`.
   3. `manager_operation_in_flight()` (`crates/plugin/oxideterm-gpui-plugins/src/plugin_entity.rs`) includes `self.manager_state.active_install.is_some()`, mistakes the just-set flag for an already-running operation, and returns `false` without spawning the installer task.

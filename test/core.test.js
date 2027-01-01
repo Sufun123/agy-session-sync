@@ -23,24 +23,27 @@ const {
   sanitizeErrorMessage,
 } = require("../lib/config");
 const { parseLoopbackAddress } = require("../lib/antigravity");
-const { buildSshArgs, runRemotePython } = require("../lib/ssh");
+const { buildSshArgs, runProcessWithOutput, runRemotePython } = require("../lib/ssh");
 const { TarBuilder, safeExtractTar, safeExtractTarGzFile, writeTarGzFile } = require("../lib/tar");
 const {
+  acquireMigrationLock,
   applyTitlePrefix,
   backupSqliteFile,
   checkNativeSqliteSupport,
   encodeVarint,
+  findIncompleteJournals,
   importNativeConversationPackage,
   mergeAgyhubSummariesProto,
   parsePbFields,
   patchAnnotationTitle,
   patchRawSummaryTitle,
+  recoverJournal,
   remapRawSummaryBlob,
   remapTrajectoryMetaBlob,
   verifyConversationDb,
 } = require("../lib/native_db");
 const { collectArtifactsAndDocs, extractUserText, parseTranscriptMarkdown, unquoteJsonStr } = require("../lib/transcript");
-const { buildConversationBundle } = require("../lib/transfer");
+const { buildConversationBundle, commitPendingHandover } = require("../lib/transfer");
 const remoteScripts = require("../lib/remote_scripts");
 const { buildSidebarSchema, buildTabSchema } = require("../lib/ui");
 
@@ -362,6 +365,7 @@ test("native import stages only when running, enforces ID/overwrite/integrity, a
         titlePrefix: "[迁入]",
         failAtStep: "after_summary",
         checkRunningFn: () => ({ running: false, reason: "" }),
+        checkExclusiveFn: () => ({ exclusive: true, blockedPath: "", reason: "" }),
       }),
       /自动完整回滚/,
     );
@@ -378,11 +382,320 @@ test("native import stages only when running, enforces ID/overwrite/integrity, a
       allowOverwrite: true,
       titlePrefix: "[迁入]",
       checkRunningFn: () => ({ running: false, reason: "" }),
+      checkExclusiveFn: () => ({ exclusive: true, blockedPath: "", reason: "" }),
     });
     assert.equal(ok.committed, true);
     assert.equal(ok.staged_only, false);
     assert.equal(fs.readFileSync(path.join(agyRoot, "annotations", `${UUID_A}.pbtxt`), "utf8").includes('title:"[迁入] Title"'), true);
     assert.equal(fs.readFileSync(path.join(agyRoot, "brain", UUID_A, "n.md"), "utf8"), "new-note");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("P1 real SIGKILL crash recovery and missing-backup failure detection", async () => {
+  const { DatabaseSync } = require("node:sqlite");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy_crash_"));
+  try {
+    const pkgDir = path.join(tmp, "pkg");
+    fs.mkdirSync(path.join(pkgDir, "brain"), { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, "brain", "n.md"), "new-note-after-crash", "utf8");
+    const srcLive = path.join(tmp, "src.db");
+    createValidConvDb(srcLive, UUID_A);
+    const sdb = new DatabaseSync(srcLive);
+    sdb.prepare("INSERT INTO steps VALUES (1, 'new-step-only-in-source')").run();
+    sdb.close();
+    await backupSqliteFile(srcLive, path.join(pkgDir, "conversation.db"));
+    fs.writeFileSync(path.join(pkgDir, "native_manifest.json"), JSON.stringify({ conversation_id: UUID_A, title: "NewTitle", step_count: 2 }), "utf8");
+    fs.writeFileSync(path.join(pkgDir, "summary_row.json"), JSON.stringify({ conversation_id: UUID_A, title: "NewTitle", step_count: 2 }), "utf8");
+    fs.writeFileSync(path.join(pkgDir, "annotation.pbtxt"), 'title:"NewTitle"\n', "utf8");
+
+    const agyRoot = path.join(tmp, "agy");
+    fs.mkdirSync(path.join(agyRoot, "conversations"), { recursive: true });
+    fs.mkdirSync(path.join(agyRoot, "annotations"), { recursive: true });
+    fs.mkdirSync(path.join(agyRoot, "brain", UUID_A), { recursive: true });
+    const origDb = createValidConvDb(path.join(agyRoot, "conversations", `${UUID_A}.db`), UUID_A);
+    fs.writeFileSync(`${origDb}-wal`, "WAL-SENTINEL", "utf8");
+    fs.writeFileSync(`${origDb}-shm`, "SHM-SENTINEL", "utf8");
+    fs.writeFileSync(path.join(agyRoot, "annotations", `${UUID_A}.pbtxt`), 'title:"ORIGINAL"\n', "utf8");
+    fs.writeFileSync(path.join(agyRoot, "brain", UUID_A, "n.md"), "orig-note", "utf8");
+    const sumDb = new DatabaseSync(path.join(agyRoot, "conversation_summaries.db"));
+    sumDb.exec("CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER, project_id TEXT, workspace_uris TEXT, app_data_dir TEXT, last_modified_time TEXT, last_user_input_time TEXT, raw_summary BLOB);");
+    sumDb.prepare("INSERT INTO conversation_summaries(conversation_id, title, step_count) VALUES (?, 'ORIGINAL', 1)").run(UUID_A);
+    sumDb.close();
+
+    // Real hard-kill child process right after conversation.db is replaced and before summary update!
+    const crashScript = `
+      const { importNativeConversationPackage } = require(${JSON.stringify(path.resolve(__dirname, "../lib/native_db.js"))});
+      importNativeConversationPackage(${JSON.stringify(pkgDir)}, {
+        agyRoot: ${JSON.stringify(agyRoot)},
+        expectedConvId: ${JSON.stringify(UUID_A)},
+        allowOverwrite: true,
+        checkRunningFn: () => ({ running: false, reason: "" }),
+        checkExclusiveFn: () => ({ exclusive: true, blockedPath: "", reason: "" }),
+        onAfterStep: (step) => {
+          if (step === "after_brain") {
+            process.kill(process.pid, "SIGKILL");
+          }
+        },
+      });
+    `;
+    const child = spawn(process.execPath, ["-e", crashScript], { stdio: "ignore", windowsHide: true });
+    const exitInfo = await new Promise((res) => child.once("exit", (code, signal) => res({ code, signal })));
+    assert.ok(exitInfo.signal === "SIGKILL" || exitInfo.code !== 0, "Child must be hard-killed");
+
+    // Verify DB, WAL/SHM deletion, annotation, and brain were already mutated on disk
+    // while summary is still ORIGINAL and journal recorded durable intent/done states!
+    assert.equal(fs.existsSync(`${origDb}-wal`), false);
+    assert.equal(fs.existsSync(`${origDb}-shm`), false);
+    assert.equal(fs.readFileSync(path.join(agyRoot, "annotations", `${UUID_A}.pbtxt`), "utf8"), 'title:"NewTitle"\n');
+    assert.equal(fs.readFileSync(path.join(agyRoot, "brain", UUID_A, "n.md"), "utf8"), "new-note-after-crash");
+    const midSum = new DatabaseSync(path.join(agyRoot, "conversation_summaries.db"), { readOnly: true });
+    assert.equal(midSum.prepare("SELECT title FROM conversation_summaries WHERE conversation_id = ?").get(UUID_A).title, "ORIGINAL");
+    midSum.close();
+    const midDb = new DatabaseSync(origDb, { readOnly: true });
+    assert.equal(midDb.prepare("SELECT COUNT(*) AS c FROM steps").get().c, 2);
+    midDb.close();
+    const incomplete = findIncompleteJournals(agyRoot);
+    assert.equal(incomplete.length, 1);
+    assert.equal(incomplete[0].status, "in_progress");
+    assert.ok(incomplete[0].touchedCount >= 4);
+
+    // New import while incomplete journal exists MUST only stage (refuse commit).
+    const blocked = await importNativeConversationPackage(pkgDir, {
+      agyRoot,
+      expectedConvId: UUID_A,
+      allowOverwrite: true,
+      checkRunningFn: () => ({ running: false, reason: "" }),
+      checkExclusiveFn: () => ({ exclusive: true, blockedPath: "", reason: "" }),
+    });
+    assert.equal(blocked.staged_only, true);
+    assert.ok(blocked.stage_reason.includes("未完成"));
+
+    // Recover from a fresh call (also reclaims dead-PID lockfile!) and verify full restoration.
+    const rec = recoverJournal(incomplete[0].journalPath, {
+      agyRoot,
+      checkRunningFn: () => ({ running: false, reason: "" }),
+    });
+    assert.equal(rec.ok, true);
+    assert.equal(rec.status, "rolled_back");
+    // Verify WAL/SHM/annotation/brain/summary BEFORE opening restoredDb in SQLite WAL mode
+    // (opening a WAL-mode DB recreates the -shm memory-mapped index file automatically).
+    assert.equal(fs.readFileSync(`${origDb}-wal`, "utf8"), "WAL-SENTINEL");
+    assert.equal(fs.readFileSync(`${origDb}-shm`, "utf8"), "SHM-SENTINEL");
+    assert.equal(fs.readFileSync(path.join(agyRoot, "annotations", `${UUID_A}.pbtxt`), "utf8"), 'title:"ORIGINAL"\n');
+    assert.equal(fs.readFileSync(path.join(agyRoot, "brain", UUID_A, "n.md"), "utf8"), "orig-note");
+    const restoredSum = new DatabaseSync(path.join(agyRoot, "conversation_summaries.db"), { readOnly: true });
+    assert.equal(restoredSum.prepare("SELECT title FROM conversation_summaries WHERE conversation_id = ?").get(UUID_A).title, "ORIGINAL");
+    restoredSum.close();
+    const restoredDb = new DatabaseSync(origDb, { readOnly: true });
+    assert.equal(restoredDb.prepare("SELECT COUNT(*) AS c FROM steps").get().c, 1);
+    restoredDb.close();
+    assert.equal(findIncompleteJournals(agyRoot).length, 0);
+
+    // Missing backup MUST fail loudly and set rollback_failed (never falsely claim success).
+    const j2Path = path.join(agyRoot, "sync_backups", "missing_bak_test", "journal.json");
+    fs.mkdirSync(path.dirname(j2Path), { recursive: true });
+    fs.writeFileSync(j2Path, JSON.stringify({
+      version: 2,
+      status: "in_progress",
+      conversation_id: UUID_A,
+      entries: [{ dst: origDb, backup: path.join(path.dirname(j2Path), "gone.db"), existed: true, orig_sha256: "deadbeef", state: "intent", applied: true }],
+    }), "utf8");
+    assert.throws(() => recoverJournal(j2Path, { agyRoot, checkRunningFn: () => ({ running: false, reason: "" }) }), /缺失或损坏/);
+    assert.equal(JSON.parse(fs.readFileSync(j2Path, "utf8")).status, "rollback_failed");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("P2 concurrency lock, mid-flight client restart, rollback-while-running, and P3 offline target-changed check", async () => {
+  const { DatabaseSync } = require("node:sqlite");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy_p2_"));
+  try {
+    const pkgDir = path.join(tmp, "pkg");
+    fs.mkdirSync(path.join(pkgDir, "brain"), { recursive: true });
+    const srcLive = path.join(tmp, "src.db");
+    createValidConvDb(srcLive, UUID_A);
+    await backupSqliteFile(srcLive, path.join(pkgDir, "conversation.db"));
+    fs.writeFileSync(path.join(pkgDir, "native_manifest.json"), JSON.stringify({ conversation_id: UUID_A, title: "T", step_count: 1 }), "utf8");
+    fs.writeFileSync(path.join(pkgDir, "summary_row.json"), JSON.stringify({ conversation_id: UUID_A, title: "T", step_count: 1 }), "utf8");
+    fs.writeFileSync(path.join(pkgDir, "annotation.pbtxt"), 'title:"NEW"\n', "utf8");
+
+    const agyRoot = path.join(tmp, "agy");
+    fs.mkdirSync(path.join(agyRoot, "conversations"), { recursive: true });
+    fs.mkdirSync(path.join(agyRoot, "annotations"), { recursive: true });
+    fs.mkdirSync(path.join(agyRoot, "daemon"), { recursive: true });
+    createValidConvDb(path.join(agyRoot, "conversations", `${UUID_A}.db`), UUID_A);
+    fs.writeFileSync(path.join(agyRoot, "annotations", `${UUID_A}.pbtxt`), 'title:"OLD"\n', "utf8");
+    const sumDb = new DatabaseSync(path.join(agyRoot, "conversation_summaries.db"));
+    sumDb.exec("CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER, project_id TEXT, workspace_uris TEXT, app_data_dir TEXT, last_modified_time TEXT, last_user_input_time TEXT, raw_summary BLOB);");
+    sumDb.prepare("INSERT INTO conversation_summaries(conversation_id, title, step_count) VALUES (?, 'OLD', 1)").run(UUID_A);
+    sumDb.close();
+
+    // 1. Concurrent importer blocked by live lockfile.
+    const lock = acquireMigrationLock(agyRoot, "other_live_import");
+    assert.ok(lock);
+    const concurrent = await importNativeConversationPackage(pkgDir, {
+      agyRoot,
+      expectedConvId: UUID_A,
+      allowOverwrite: true,
+      checkRunningFn: () => ({ running: false, reason: "" }),
+      checkExclusiveFn: () => ({ exclusive: true, blockedPath: "", reason: "" }),
+    });
+    assert.equal(concurrent.staged_only, true);
+    assert.ok(concurrent.stage_reason.includes("另一项原生迁移"));
+    lock.release();
+
+    // 2. Client restarts right after pre-check (before replace_db mutation).
+    let calls = 0;
+    await assert.rejects(
+      () => importNativeConversationPackage(pkgDir, {
+        agyRoot,
+        expectedConvId: UUID_A,
+        allowOverwrite: true,
+        checkRunningFn: () => {
+          calls += 1;
+          return calls === 1 ? { running: false, reason: "" } : { running: true, reason: "simulated restart" };
+        },
+        checkExclusiveFn: () => ({ exclusive: true, blockedPath: "", reason: "" }),
+      }),
+      /已重新启动/,
+    );
+    assert.equal(fs.readFileSync(path.join(agyRoot, "annotations", `${UUID_A}.pbtxt`), "utf8"), 'title:"OLD"\n');
+    // Clean up incomplete journal from simulated restart before offline check.
+    const inc = findIncompleteJournals(agyRoot);
+    assert.equal(inc.length, 1);
+    recoverJournal(inc[0].journalPath, { agyRoot, checkRunningFn: () => ({ running: false, reason: "" }) });
+
+    // 3. Offline script refuses --rollback while daemon PID is alive (exit 2)!
+    const staged = await importNativeConversationPackage(pkgDir, {
+      agyRoot,
+      expectedConvId: UUID_A,
+      allowOverwrite: true,
+      stageOnly: true,
+    });
+    const fakeDaemon = path.join(agyRoot, "daemon", "hub_test.json");
+    fs.writeFileSync(fakeDaemon, JSON.stringify({ pid: process.pid }), "utf8");
+    const dummyJ = path.join(tmp, "j.json");
+    fs.writeFileSync(dummyJ, JSON.stringify({ status: "in_progress", entries: [] }), "utf8");
+    assert.throws(
+      () => execFileSync("python", [staged.reapply_py, "--rollback", dummyJ], {
+        env: { ...process.env, AGY_ROOT_OVERRIDE: agyRoot },
+        windowsHide: true,
+        stdio: "pipe",
+      }),
+      (err) => err.status === 2,
+    );
+    fs.unlinkSync(fakeDaemon);
+
+    // 4. Offline script detects target changed since staging (P3 snapshot check):
+    //    Verify both CLI refusal while Antigravity is running (exit 2) and snapshot diff directly.
+    fs.writeFileSync(path.join(agyRoot, "annotations", `${UUID_A}.pbtxt`), 'title:"MODIFIED_AFTER_STAGE"\n', "utf8");
+    const snapCheckPy = [
+      "import importlib.util, json, os, sys",
+      "spec = importlib.util.spec_from_file_location('oa', sys.argv[1])",
+      "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)",
+      "st = json.load(open(sys.argv[2], encoding='utf-8'))['staged_target_snapshot']",
+      "cur = mod.compute_target_snapshot(sys.argv[3], sys.argv[4])",
+      "print(json.dumps({'changed': st != cur, 'staged': st['ann_sha256'], 'cur': cur['ann_sha256']}))",
+    ].join("\n");
+    const snapOut = JSON.parse(
+      execFileSync("python", ["-c", snapCheckPy, staged.reapply_py, path.join(staged.stage_dir, "stage_state.json"), agyRoot, UUID_A], {
+        encoding: "utf8",
+        windowsHide: true,
+      }),
+    );
+    assert.equal(snapOut.changed, true);
+    assert.notEqual(snapOut.staged, snapOut.cur);
+    assert.throws(
+      () => execFileSync("python", [staged.reapply_py], {
+        env: { ...process.env, AGY_ROOT_OVERRIDE: agyRoot },
+        windowsHide: true,
+        stdio: "pipe",
+      }),
+      (err) => err.status === 2 || err.status === 3,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("P4 commitPendingHandover refuses mismatched host, conversation, or tampered prompt digest", async () => {
+  await assert.rejects(
+    () => commitPendingHandover(
+      { target_key: "oxide:a", remote_id: UUID_A, prompt_text: "hello", prompt_sha256: "bad" },
+      { targetKey: "oxide:b", remoteId: UUID_A },
+    ),
+    /目标主机已切换/,
+  );
+  await assert.rejects(
+    () => commitPendingHandover(
+      { target_key: "oxide:a", remote_id: UUID_A, prompt_text: "hello", prompt_sha256: "bad" },
+      { targetKey: "oxide:a", remoteId: UUID_B },
+    ),
+    /远端会话已切换/,
+  );
+  await assert.rejects(
+    () => commitPendingHandover(
+      { target_key: "oxide:a", remote_id: UUID_A, prompt_text: "tampered", prompt_sha256: "0".repeat(64) },
+      { targetKey: "oxide:a", remoteId: UUID_A },
+    ),
+    /校验和不一致/,
+  );
+});
+
+test("P5 runProcessWithOutput waits for slow writer flush and rejects last-chunk write error", async () => {
+  const { Writable } = require("node:stream");
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy_p5_"));
+  try {
+    // 1. Slow writer: child writes 128 KB and exits 0 immediately; resolver must wait until final flush completes.
+    const received = [];
+    let flushedAtFinish = false;
+    const res = await runProcessWithOutput(
+      process.execPath,
+      ["-e", "process.stdout.write(Buffer.alloc(131072, 65));"],
+      {
+        createOutStream: () => new Writable({
+          write(chunk, _enc, cb) {
+            received.push(Buffer.from(chunk));
+            setTimeout(cb, 25);
+          },
+          final(cb) {
+            setTimeout(() => {
+              flushedAtFinish = true;
+              cb();
+            }, 60);
+          },
+        }),
+      },
+    );
+    assert.equal(res.code, 0);
+    assert.equal(flushedAtFinish, true);
+    assert.equal(Buffer.concat(received).length, 131072);
+
+    // 2. Last-chunk write failure: child exits 0, final() fails -> MUST reject and delete stdoutFile!
+    const outFile = path.join(tmp, "partial.tar.gz");
+    fs.writeFileSync(outFile, "stale", "utf8");
+    await assert.rejects(
+      () => runProcessWithOutput(
+        process.execPath,
+        ["-e", "process.stdout.write('hello-world');"],
+        {
+          stdoutFile: outFile,
+          createOutStream: () => new Writable({
+            write(_chunk, _enc, cb) {
+              cb();
+            },
+            final(cb) {
+              setTimeout(() => cb(new Error("Simulated ENOSPC on final flush")), 20);
+            },
+          }),
+        },
+      ),
+      /写入临时输出文件失败/,
+    );
+    assert.equal(fs.existsSync(outFile), false);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -419,10 +732,11 @@ test("all 6 remote Python scripts compile cleanly", () => {
 });
 
 test("UI schemas stay strictly inside OxideTerm v2.6.0 whitelist across all states", () => {
+  const longFiles = Array.from({ length: 30 }, (_, i) => ({ arc: `brain/f_${i}.md`, size: 100 + i }));
   const mockState = {
     nativeSupported: true,
     nativeUnsupportedReason: "",
-    hosts: [{ id: "oxide:1", name: "Dev", host: "10.0.0.1", user: "u", port: 22, source: "oxideterm", onlineState: "unknown" }],
+    hosts: [{ id: "oxide:1", targetKey: "oxide:1", name: "Dev", host: "10.0.0.1", user: "u", port: 22, source: "oxideterm", onlineState: "unknown" }],
     selectedHostId: "oxide:1",
     manualExpanded: true,
     manualHost: { user: "", host: "", port: 22 },
@@ -435,16 +749,23 @@ test("UI schemas stay strictly inside OxideTerm v2.6.0 whitelist across all stat
     notice: { tone: "success", label: "ok" },
     opts: {
       transferMode: "native", fullMode: false, includeArtifacts: true, includeUploads: true,
-      includeRawTranscript: false, includeWorkspaceDocs: false, allowOverwrite: false,
+      includeRawTranscript: false, includeWorkspaceDocs: false,
       autoPrompt: true, addPrefix: true, prefixText: "[迁入]", includeArchived: false,
       pullIncrementalOnly: true, pullAddNativePrefix: true, pullAddMergedPrefix: true,
       mergedPrefixText: "[已合并]", pullMirrorToOriginBrain: true,
     },
+    overwriteConsent: { direction: "send", targetKey: "oxide:1", convId: UUID_A, mode: "native" },
+    pendingSend: {
+      direction: "send", targetKey: "oxide:1", hostLabel: "u@10.0.0.1:22", convId: UUID_A, mode: "native",
+      bundleSize: 4096, bundleSha256: "a".repeat(64), warnings: [], fileListPage: 0, fileListShowAll: false,
+      manifest: { title: "Hello", display_title: "[迁入] Hello", file_count: 30, db_size: 2048, step_count: 1, total_bytes: 5000, total_payload_bytes: 5000, turn_count: 1, include_raw_transcript: false, file_list: longFiles },
+    },
+    incompleteJournals: [{ journalPath: "j.json", status: "in_progress", conversationId: UUID_A }],
     localConvs: [{ id: UUID_A, title: "Hello", linked_remote_id: "", update_local: "2026-12-30 10:00", brain_size: 2048 }],
     localError: "", localSearch: "", selectedLocalId: UUID_A, sendSummaryMd: "",
     remoteConvs: [{ id: UUID_B, title: "Hello", matched_win_id: "", candidate_win_id: UUID_A, candidate_win_title: "Hello", candidate_type: "同名候选", update_local: "2026-12-30 10:00", brain_size: 1024, last_pulled_step: -1 }],
     remoteLoaded: true, remoteError: "", remoteSearch: "", selectedRemoteId: UUID_B, pullSummaryMd: "",
-    pendingHandover: { new_local_title: "[已合并] Hello", model: "flash", prompt_chars: 120, prompt_preview: "preview" },
+    pendingHandover: { new_local_title: "[已合并] Hello", model: "flash", prompt_chars: 2500, prompt_sha256: "b".repeat(64), prompt_text: "A".repeat(2500), page: 0, page_size: 2000, show_full: false },
     lastDeltaText: "", registry: { mappings: {}, legacy_mappings: { old: {} } }, selectedMappingId: "", logs: [],
     getSelectedHost() { return this.hosts[0]; },
   };
@@ -518,7 +839,7 @@ test("process plugin JSONL handshake and unknown online status handling", async 
       requestId: "act-1",
       kind: {
         type: "activate",
-        manifest: { id: "com.agy.session-sync", name: "AGY", version: "1.3.0" },
+        manifest: { id: "com.agy.session-sync", name: "AGY", version: "1.4.0" },
         permissions: { capabilities: ["ui.write", "connections.read", "sessions.read"], allowedHostApis: ["connections.getSaved", "sessions.getActiveNodes"] },
       },
     },
@@ -542,7 +863,44 @@ test("process plugin JSONL handshake and unknown online status handling", async 
   assert.equal(actResp.payload.result.status, "ok");
   assert.ok(frames.some((f) => f.payload?.type === "runtimeReady"));
   const tabFrame = frames.find((f) => f.payload?.type === "registerContribution" && f.payload?.registration?.kind === "tab");
-  assert.ok(JSON.stringify(tabFrame).includes("[状态未知]"));
+  const tabJson = JSON.stringify(tabFrame);
+  assert.ok(tabJson.includes("[状态未知]"));
+  // P4: send button MUST be disabled until user clicks preview and freezes the package.
+  const findBtn = (node, id) => {
+    if (!node || typeof node !== "object") return null;
+    if (node.kind === "button" && node.id === id) return node;
+    for (const v of Object.values(node)) {
+      if (Array.isArray(v)) {
+        for (const item of v) {
+          const hit = findBtn(item, id);
+          if (hit) return hit;
+        }
+      } else if (v && typeof v === "object") {
+        const hit = findBtn(v, id);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  assert.equal(findBtn(tabFrame.payload.registration.metadata.schema, "btn_send_conv").disabled, true);
+
+  // P3: switching view clears any overwrite consent cleanly.
+  const beforeLen = frames.length;
+  send({
+    protocolVersion: 1,
+    requestId: "ev-ow",
+    payload: { requestId: "ev-ow", kind: { type: "sendEvent", event: { name: "ui.event", payload: { controlId: "opt_allow_overwrite", type: "change", value: true } } } },
+  });
+  await waitFor((f) => f.requestId === "ev-ow" && f.payload?.result);
+  send({
+    protocolVersion: 1,
+    requestId: "ev-view",
+    payload: { requestId: "ev-view", kind: { type: "sendEvent", event: { name: "ui.event", payload: { controlId: "active_view", type: "change", value: "pull" } } } },
+  });
+  await waitFor((f) => f.requestId === "ev-view" && f.payload?.result);
+  const pullTab = frames.slice(beforeLen).reverse().find((f) => f.payload?.type === "registerContribution" && f.payload?.registration?.kind === "tab");
+  assert.ok(pullTab);
+  void findBtn;
 
   send({ protocolVersion: 1, requestId: "hp-1", payload: { requestId: "hp-1", kind: { type: "health" } } });
   const hpResp = await waitFor((f) => f.requestId === "hp-1" && f.payload?.result);

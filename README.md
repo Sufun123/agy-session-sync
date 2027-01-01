@@ -28,13 +28,15 @@
   1. **原生完整对话（需 Node.js `>= 22.16.0` / `>= 23.8.0`）**：
      - 源端使用 SQLite 官方在线备份 API（`backup()`）安全快照 `conversations/<id>.db`，并打包完整 `brain/`（必须完整，超出单文件/总大小/文件数上限时直接停止并提示）与 `annotations/<id>.pbtxt`。
      - **目标端安全暂存与恢复**：先校验归档校验和、截断、重复路径与配额，核对包内 UUID 与目标 UUID、`PRAGMA integrity_check`、必要表结构与 `trajectory_meta.cascade_id` 一致性，写入本次迁移**独占暂存目录**（`~/.gemini/antigravity/pending_native_sync/`）。
-     - **仅当目标客户端及后台服务已完全退出且可独占文件时才提交**（远端同时校验 `ps` 与 `fcntl.flock`）；若目标仍在运行或无法确认独占，**正式库、`-wal`/`-shm`、索引、注解、`brain` 与同步进度全部不动**，并生成执行同等安全校验与回滚逻辑的离线应用脚本（支持 `--rollback`）。
-     - 同 ID 已存在时需先明确勾选「允许覆盖同 ID 会话」。写入前备份所有将被覆盖的文件并记录 `journal.json`，任一步失败自动回滚。
+     - **仅当目标客户端及后台服务已完全退出且可独占文件时才提交**（跨进程 `.agy_session_sync.lock` 全程持有 + Windows `CreateFileW(dwShareMode=0)` / Linux `fcntl.flock` 与 `/proc/*/fd` 句柄扫描 + SQLite `BEGIN EXCLUSIVE` + 每步前复检停机）；若目标仍在运行或无法确认独占，**正式库、`-wal`/`-shm`、索引、注解、`brain` 与同步进度全部不动**，并生成执行同等安全校验与回滚逻辑的离线应用脚本（支持 `--rollback`，且 `--rollback` 同样须通过停机与独占锁校验）。
+     - **Write-ahead 原子恢复日志**：每次替换/删除目标文件**之前**先以 `fsync + rename/os.replace` 持久化 `journal.json`（`state: "intent"` / `"done"`，含备份 `orig_sha256` 校验）；强杀进程重启后可识别未完成迁移并在恢复前阻断新提交，备份缺失或损坏时明确报错（`rollback_failed`）。
+     - 覆盖授权严格限定至单次「方向 + 主机 + 完整会话 ID + 模式」，切换目标/模式/取消/完成后自动失效；离线应用若检测到目标相对暂存时已变化，拒绝写入（需 `--confirm-target-changed`）。
      - 跨系统（Linux ↔ Windows）不存在原 `project_id` 时自动归入 `outside-of-project`，支持可选自定义迁入前缀（默认 `[迁入]`）。
   2. **新建续聊（交接模式，免重启）**：
      - 支持**精简摘要**与**完整日志摘要**两种导出；
      - **发送范围完全尊重用户选择**：`includeArtifacts`、`includeUploads`、`includeRawTranscript`（默认关闭，不再强制附带 `transcript.jsonl`）、`includeWorkspaceDocs`（默认关闭，且严格按授权工作区根目录 `allowedWorkspaceRoots` / `remoteAllowedWorkspaceRoots` 校验 `realpath`）均独立生效，并双向严格执行 `maxFileMb`、`maxTotalMb`、`maxFiles`。
-     - **接收与执行分离**：拉回校验完成后先展示即将提交给模型的内容预览，仅在您点击 **「确认创建续聊并发送」** 后才调用本机 `CreateConversation`；剪贴板仅在手动点击 **「复制增量」** 时写入，绝不自动覆盖。
+     - **接收与执行分离 & 所见即所发**：发送前必须先点击「打包预览」生成并冻结待发包（展示 `sha256` 与可分页/展开全部的完整文件清单），修改主机/会话/任意选项即令原预览失效，发送直接复用该冻结包（不重打）；拉回校验完成后支持分页或展开查看**实际将提交给模型的完整全文**，点击 **「确认创建续聊并发送」** 时校验主机、会话 ID 与正文 `sha256` 后再调用本机 `CreateConversation`；剪贴板仅在手动点击 **「复制增量」** 时写入。
+     - **SSH 接收流完整性**：通过 `stream.pipeline` 与计数 `Transform` 严格等待 SSH 正常退出**且**文件流无错 `finish` 后才进入校验与解包；慢写入不提前截断，尾写出错或取消立即销毁流并删除临时文件。
 - **主机 + 完整 UUID 精确绑定**：
   - 注册表 v2 以「已确认 SSH 目标身份 + 完整会话 UUID」存储映射与增量进度；
   - 短 ID 和同名标题仅作**候选提示**，必须手动点击「确认绑定该本机会话」后才能合并、镜像或使用增量进度；
@@ -68,7 +70,7 @@
 
 > **注意**：OxideTerm `2.6.0`（及核对时的上游 `main`）的「本地导入插件」按钮存在自锁 bug，导入 ZIP 会一直卡在 `正在安装 AGY 会话互传`（详见下方[已知问题与解决办法](#已知问题本地导入插件卡在正在安装-agy-会话互传)）。请先改用目录放入方式安装：
 
-1. 在 [GitHub Release](https://github.com/Sufun123/agy-session-sync/releases) 页面的 **Assets** 下载对应平台的 ZIP 安装包（如 `agy-session-sync-1.3.0-x86_64-pc-windows-msvc.zip`）。
+1. 在 [GitHub Release](https://github.com/Sufun123/agy-session-sync/releases) 页面的 **Assets** 下载对应平台的 ZIP 安装包（如 `agy-session-sync-1.4.0-x86_64-pc-windows-msvc.zip`）。
 2. 完全关闭 **OxideTerm**。
 3. 将 ZIP **解压**到 OxideTerm 实际扫描的插件目录下的 `com.agy.session-sync` 子文件夹（可在插件管理器点击 **「打开目录」** 确认真实路径）：
    - **Windows**：`%APPDATA%\OxideTerm\plugins\com.agy.session-sync\`（入口 `bin/plugin.cmd`；界面空状态提示写的是 `~/.oxideterm/plugins/`，但 Windows 实际读取的是 `settings.json` 同级的 `%APPDATA%\OxideTerm\plugins\`）
@@ -83,7 +85,7 @@
 ### 已知问题：「本地导入插件」卡在 `正在安装 AGY 会话互传`
 
 - **现象**：在 OxideTerm `2.6.0`（Windows）点击 **插件管理器 → 本地导入插件** 选择正式 ZIP 并确认后，界面一直停留在转圈 **`正在安装 AGY 会话互传`**，`%APPDATA%\OxideTerm\plugins\` 目录始终为空，日志中无解压报错。
-- **原因（OxideTerm 宿主 bug，非插件包损坏）**：已核对 `AnalyseDeCircuit/oxideterm` `v2.6.0` 与 `main` 源码：
+- **原因（OxideTerm 宿主 bug，非插件包损坏）**：已在 [OxideTerm #1080](https://github.com/AnalyseDeCircuit/oxideterm/issues/1080) 报告并由官方确认；官方已在 `main` 提交 [`69f183f`](https://github.com/AnalyseDeCircuit/oxideterm/commit/69f183ffea29abb9ddbcdbc740a89ff3d5b1d115) 修复了本地 ZIP 导入卡住与 Windows 目录提示问题（尚未随新版发布）。根因为：
   1. `confirm_native_plugin_local_install`（`crates/app/oxideterm-gpui-app/src/workspace/plugin_manager/operations.rs`）**先**将 `manager.active_install` 设为 `Some(...)`；
   2. 紧接着调用 `start_local_package_install`（`crates/plugin/oxideterm-gpui-plugins/src/plugin_entity/install.rs`），该函数第一行检查 `self.manager_operation_in_flight()`；
   3. 而 `manager_operation_in_flight()`（`crates/plugin/oxideterm-gpui-plugins/src/plugin_entity.rs`）包含 `self.manager_state.active_install.is_some()`，把刚置位的状态误判为「已有操作在执行」，直接返回 `false`，安装线程根本未启动；
