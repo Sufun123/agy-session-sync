@@ -6,66 +6,55 @@
 [![OxideTerm](https://img.shields.io/badge/OxideTerm-%3E%3D2.6.0%2C%20%3C3.0.0-0ea5e9.svg)](https://github.com/AnalyseDeCircuit/oxideterm)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-22c55e.svg)](#requirements)
 
-**AGY Session Sync** (`com.agy.session-sync`) is an independent, MIT-licensed **OxideTerm native process plugin** for bidirectional Google Antigravity session transfer and incremental pull-and-merge with generated documents over SSH.
+**AGY Session Sync** (`com.agy.session-sync`) is an independent, MIT-licensed **OxideTerm native process plugin** for hardened bidirectional **Google Antigravity** session and file synchronization over OpenSSH.
 
-Rendered natively by OxideTerm's GPUI engine—zero third-party npm dependencies, no bundled Electron or WebView overhead.
+Rendered natively via OxideTerm's GPUI engine with zero third-party npm dependencies.
 
 ---
 
-## Features
+## Connection & Compatibility Notes
 
-- **Automatic SSH host discovery**: Aggregates saved SSH connections (marking `[在线]` active nodes) from OxideTerm and `~/.ssh/config`, with optional manual host override.
-- **Three transfer modes (both Send and Pull)**:
-  1. **Native Full Conversation (default)**: Safely snapshots the live WAL database `conversations/<id>.db` via SQLite's online backup API (`backup()`), streams it with `brain/<id>/`, `annotations/<id>.pbtxt`, `conversation_summaries.db` metadata, and referenced workspace docs. **After restarting the target Antigravity client, the full native chat bubbles, tool calls, diffs, and timeline dots appear directly in the UI.** Unknown cross-OS `project_id` values are remapped cleanly to `outside-of-project`, with automatic backups saved under `~/.gemini/antigravity/sync_backups/`. If an existing `.db` is locked by a running client, an `apply_native_<id8>.cmd` helper is generated for one-click apply after quitting.
-  2. **New Handover + Full Markdown/JSONL**: No restart required; creates a new continuation conversation with untruncated `thinking`, full tool calls/outputs, and `transcript_full.jsonl`.
-  3. **New Handover + Summary**: No restart required; lightest weight.
-- **Auto-loading Pull & Registry**: Automatically loads remote conversations when opening the Pull tab, switching hosts, probing, or finishing a send. Tracks exact local↔remote ID mappings with logs and one-click folder access.
-- **Safe by design**: Never raw-copies active WAL SQLite DBs; backs up existing DBs and index files before writes; keeps remote CSRF tokens strictly on the remote loopback (`127.0.0.1`); stores zero SSH passwords; blocks tar traversal, absolute paths, and links with PAX UTF-8 support.
+- **Independent OpenSSH connection**: Spawns a standalone `ssh` process (`BatchMode=yes`). It does **not** reuse OxideTerm's already-authenticated SSH session and stores no SSH passwords.
+- **SSH Config alias preservation**: Concrete aliases in `~/.ssh/config` are passed directly to `ssh` so `ProxyJump`, `ProxyCommand`, `HostName`, and `IdentityFile` policies stay intact.
+- **Strict host-key checking**: Defaults to `strictHostKey: "yes"`. `accept-new` is opt-in only for first-time trust; `no` has been removed.
+- **OxideTerm `v2.6.0` online status**: `sessions.getActiveNodes` only returns `{ nodeId, sessionId, connectionState }` (no `host`/`user`/`port`). Status is matched strictly via `savedConnectionId` when present; otherwise hosts display **`[状态未知]`** (unknown) without inferring offline status or initiating connections.
+- **Node.js `sqlite.backup()` requirement**: `node:sqlite` added `backup()` in **Node.js `22.16.0` / `23.8.0`**. The plugin checks `typeof sqlite.backup === "function"` at runtime and disables native SQLite transfer cleanly when unavailable, keeping handover modes usable.
+
+---
+
+## Key Safeguards & Features
+
+1. **Native Full-History Transfer (staging + exclusive commit + rollback)**
+   - Snapshots source DBs safely via SQLite's online backup API (`backup()`).
+   - Verifies archive checksums, truncation/EOF integrity, duplicate paths, quotas (`maxFileMb`, `maxTotalMb`, `maxFiles`), `PRAGMA integrity_check`, required tables, and `trajectory_meta.cascade_id === expected_id`.
+   - Always extracts into a migration-exclusive staging dir (`~/.gemini/antigravity/pending_native_sync/`).
+   - Commits **only** when the target Antigravity client and background `language_server` are confirmed stopped and files allow exclusive access (using `ps` + `fcntl.flock` on Linux); otherwise live DB, `-wal`/`-shm`, summaries, proto cache, annotations, brain, and sync progress remain completely untouched.
+   - Backs up all overwritten files with a `journal.json` and rolls back automatically on failure. Generated offline apply scripts perform the exact same checks and support `--rollback`.
+   - Requires explicit overwrite confirmation when the target already has the same conversation ID. Supports optional custom title prefix (`[迁入]`).
+2. **No-Restart Handover Mode (strict scope + confirmation)**
+   - Independent toggles for `includeArtifacts`, `includeUploads`, `includeRawTranscript` (default `false`), and `includeWorkspaceDocs` (default `false`, verified via `realpath` strictly inside `allowedWorkspaceRoots` / `remoteAllowedWorkspaceRoots`).
+   - Strict `maxFileMb`, `maxTotalMb`, and `maxFiles` limits enforced bidirectionally (no silent 500 MB overrides).
+   - Splits receive from submit: pulled handover content is verified and previewed before submitting to `CreateConversation`, and clipboard writes occur only when clicking the explicit copy button.
+3. **Host + Full-UUID Binding & Security**
+   - Registry v2 binds mappings and incremental progress to `(target_key, full_uuid)`. Short IDs and matching titles are treated strictly as unconfirmed candidates.
+   - Switching/refreshing hosts clears stale lists, previews, and pending handovers. Legacy v1 records stay isolated under `legacy_mappings`.
+   - Validates SSH targets/aliases/users/ports and places `--` before destination.
+   - Loopback-only HTTP client locally; remote CSRF requests disable environment proxies (`ProxyHandler({})`) and refuse all redirects.
+   - Sanitized errors/logs (no raw HTTP bodies, credentials, or chat contents).
+   - Active transfers support explicit cancellation and abort/cleanup on plugin deactivation.
 
 ---
 
 ## Requirements
 
 - **OxideTerm**: `>= 2.6.0, < 3.0.0` (verified on `2.6.0` Windows x86-64)
-- **Local**: Node.js `>= 22.13` (uses built-in `node:sqlite` for native online backup; handover modes work on Node 18+) and OpenSSH client (`ssh`)
-- **Remote**: Linux host with `python3` (built-in `sqlite3`); handover creation also requires an active Antigravity `language_server`
-- **Auth**: Key-based SSH authentication (`BatchMode=yes`)
+- **Local**: Node.js **`>= 22.16.0`** (or `>= 23.8.0`) for native SQLite backup mode; OpenSSH client (`ssh`)
+- **Remote**: Linux host with `python3` (built-in `sqlite3`)
+- **Auth**: SSH key authentication (`BatchMode=yes`)
 
 ---
 
-## Installation
-
-### From GitHub Release (recommended)
-1. Download the ZIP asset for your platform (e.g., `agy-session-sync-1.2.2-x86_64-pc-windows-msvc.zip`).
-2. Open **Plugin Manager → Installed → Import local plugin** in OxideTerm and select the ZIP.
-3. Enable **AGY 会话互传** and approve the requested minimal permissions.
-
-### Manual local install
-- **Windows**: Copy to `%APPDATA%\OxideTerm\plugins\com.agy.session-sync` (`runtime.entry`: `bin/plugin.cmd`)
-- **macOS / Linux**: Copy to `~/.config/OxideTerm/plugins/com.agy.session-sync`, change `runtime.entry` to `bin/plugin`, and run `chmod +x bin/plugin`
-
----
-
-## Local Data Paths
-
-User sync state lives outside the plugin install directory so updates never wipe history:
-- Bidirectional mapping registry: `~/.gemini/antigravity/agy_session_sync_registry.json`
-- Pulled merge histories and docs: `~/.gemini/antigravity/synced_from_remote/`
-
----
-
-## Permissions
-
-| Capability | Purpose |
-| --- | --- |
-| `ui.write` | Registers the tab view, sidebar panel, and toast notifications |
-| `connections.read` | Reads saved SSH host projections (no passwords or private keys) |
-| `sessions.read` | Highlights online nodes |
-| `runtime.process.trusted` | Implicit for OxideTerm process plugins (runs `ssh` and reads local `~/.gemini/antigravity`) |
-
----
-
-## Development, Testing & Packaging
+## Installation & Verification
 
 ```bash
 npm run check
@@ -74,7 +63,7 @@ npm run package:win
 npm run package:unix
 ```
 
-`package.mjs` emits a POSIX forward-slash ZIP under `dist/` and prints exact byte size and SHA-256 digest for GitHub Releases and `oxideterm-plugins` marketplace submissions.
+Download platform packages from GitHub Releases Assets (e.g., `agy-session-sync-1.3.0-x86_64-pc-windows-msvc.zip`) and import via **Plugin Manager → Installed → Import local plugin**.
 
 ---
 

@@ -3,9 +3,9 @@
 "use strict";
 
 /**
- * OxideTerm Native process plugin entrypoint for AGY Session Sync.
+ * OxideTerm Native process plugin entrypoint for AGY Session Sync (v1.3.0).
  * Protocol: newline-delimited JSON envelopes (protocolVersion: 1) over stdin/stdout.
- * All diagnostics go strictly to stderr; stdout is reserved for protocol frames.
+ * All diagnostics go strictly to stderr (sanitized); stdout is reserved for protocol frames.
  */
 
 const fs = require("node:fs");
@@ -16,11 +16,15 @@ const {
   getAgyRoot,
   getSyncedRoot,
   loadRegistry,
+  recordMapping,
   deleteMapping,
+  makeTargetKey,
   parseSshConfigHosts,
   formatNow,
+  sanitizeErrorMessage,
 } = require("../lib/config");
 const { listLocalConversations } = require("../lib/antigravity");
+const { checkNativeSqliteSupport } = require("../lib/native_db");
 const { copyToClipboard, openLocalFolder } = require("../lib/ssh");
 const { formatBytes } = require("../lib/transcript");
 const {
@@ -32,7 +36,8 @@ const {
   sendNativeConversationRemote,
   dryRunPullRemote,
   dryRunPullNativeRemote,
-  pullAndMergeRemote,
+  prepareHandoverPullRemote,
+  commitPendingHandover,
   pullNativeConversationRemote,
 } = require("../lib/transfer");
 const { buildSidebarSchema, buildTabSchema } = require("../lib/ui");
@@ -46,10 +51,13 @@ const PANEL_ID = "agy-sync-panel";
 const TAB_REG_ID = "agy-sync-tab-view";
 const PANEL_REG_ID = "agy-sync-panel-view";
 
+const nativeCap = checkNativeSqliteSupport();
+
 let nextHostRequestId = 1;
 const pendingHostCalls = new Map();
 let allowedHostApis = new Set();
 let stopping = false;
+let activeOp = null;
 
 function writeFrame(payload, requestId = null) {
   if (stopping) return;
@@ -68,7 +76,7 @@ function respondError(requestId, code, message) {
       requestId,
       result: {
         status: "error",
-        error: { code, message: String(message || "Unknown error"), recoverable: true },
+        error: { code, message: sanitizeErrorMessage(message || "Unknown error"), recoverable: true },
       },
     },
     requestId,
@@ -83,7 +91,7 @@ function appendDiagError(tag, err) {
   try {
     const logPath = path.join(getAgyRoot(), "agy_session_sync_error.log");
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
-    const line = `[${formatNow()}] ${tag}: ${String(err?.stack || err || "unknown").slice(0, 800)}\n`;
+    const line = `[${formatNow()}] ${tag}: ${sanitizeErrorMessage(err?.message || err || "unknown", 240)}\n`;
     fs.appendFileSync(logPath, line, "utf8");
   } catch {
     // ignore logging failures
@@ -92,11 +100,11 @@ function appendDiagError(tag, err) {
 
 process.on("uncaughtException", (err) => {
   appendDiagError("uncaughtException", err);
-  process.stderr.write(`AGY uncaughtException: ${err?.message || err}\n`);
+  process.stderr.write(`AGY uncaughtException: ${sanitizeErrorMessage(err?.message || err)}\n`);
 });
 process.on("unhandledRejection", (err) => {
   appendDiagError("unhandledRejection", err);
-  process.stderr.write(`AGY unhandledRejection: ${err?.message || err}\n`);
+  process.stderr.write(`AGY unhandledRejection: ${sanitizeErrorMessage(err?.message || err)}\n`);
 });
 
 function callHost(namespace, method, args = {}, timeoutMs = 1500) {
@@ -122,10 +130,17 @@ function callHost(namespace, method, args = {}, timeoutMs = 1500) {
 
 function safeNotify(title, description, variant = "info") {
   if (!canCallHost("ui", "showToast")) return;
-  callHost("ui", "showToast", { title, description, variant }).catch(() => {});
+  callHost(
+    "ui",
+    "showToast",
+    { title: sanitizeErrorMessage(title, 60), description: sanitizeErrorMessage(description, 160), variant },
+    1500,
+  ).catch(() => {});
 }
 
 const state = {
+  nativeSupported: nativeCap.supported,
+  nativeUnsupportedReason: nativeCap.reason,
   hosts: [],
   selectedHostId: "",
   manualExpanded: false,
@@ -140,22 +155,27 @@ const state = {
   settings: {
     model: "flash",
     maxFileMb: 30,
+    maxTotalMb: 200,
+    maxFiles: 500,
     maxInlineChars: 12000,
+    allowedWorkspaceRoots: "",
+    remoteAllowedWorkspaceRoots: "",
     identityFile: "",
-    strictHostKey: "accept-new",
+    strictHostKey: "yes",
   },
   opts: {
-    transferMode: "native",
-    fullMode: true,
+    transferMode: nativeCap.supported ? "native" : "handover_summary",
+    fullMode: false,
     includeArtifacts: true,
     includeUploads: true,
-    includeWorkspaceDocs: true,
+    includeRawTranscript: false,
+    includeWorkspaceDocs: false,
+    allowOverwrite: false,
     autoPrompt: true,
     addPrefix: false,
     prefixText: "[迁入]",
     includeArchived: false,
     pullIncrementalOnly: true,
-    pullCreateLocal: true,
     pullAddNativePrefix: false,
     pullAddMergedPrefix: true,
     mergedPrefixText: "[已合并]",
@@ -173,6 +193,7 @@ const state = {
   remoteSearch: "",
   selectedRemoteId: "",
   pullSummaryMd: "",
+  pendingHandover: null,
   lastDeltaText: "",
   registry: loadRegistry(),
   selectedMappingId: "",
@@ -183,13 +204,30 @@ const state = {
 };
 
 function addLog(msg) {
-  const line = `[${formatNow().slice(11)}] ${msg}`;
+  const line = `[${formatNow().slice(11)}] ${sanitizeErrorMessage(msg, 220)}`;
   state.logs.push(line);
   if (state.logs.length > 150) state.logs = state.logs.slice(-150);
 }
 
 function setNotice(tone, label, description = "") {
-  state.notice = { tone, label, description };
+  state.notice = {
+    tone,
+    label: sanitizeErrorMessage(label, 120),
+    description: description ? sanitizeErrorMessage(description, 220) : "",
+  };
+}
+
+function clearHostScopedState() {
+  state.probeState = "idle";
+  state.remoteFetchSeq += 1;
+  state.remoteConvs = [];
+  state.remoteLoaded = false;
+  state.remoteError = "";
+  state.selectedRemoteId = "";
+  state.pullSummaryMd = "";
+  state.sendSummaryMd = "";
+  state.pendingHandover = null;
+  state.lastDeltaText = "";
 }
 
 function publishUI() {
@@ -219,9 +257,48 @@ function publishUI() {
   });
 }
 
+function cancelActiveOperation(reason = "已取消传输并清理临时文件") {
+  if (!activeOp) return false;
+  const op = activeOp;
+  op.cancelled = true;
+  if (op.controller) {
+    try {
+      op.controller.abort();
+    } catch {
+      // ignore
+    }
+  }
+  if (op.child) {
+    try {
+      op.child.kill();
+    } catch {
+      // ignore
+    }
+  }
+  activeOp = null;
+  state.busy = false;
+  state.busyAction = "";
+  state.progressValue = 0;
+  state.progressLabel = "";
+  setNotice("warning", reason);
+  addLog(`[取消] ${reason}`);
+  publishUI();
+  return true;
+}
+
 async function loadPluginSettings() {
   if (!canCallHost("settings", "get")) return;
-  const keys = ["model", "maxFileMb", "maxInlineChars", "identityFile", "strictHostKey"];
+  const keys = [
+    "model",
+    "maxFileMb",
+    "maxTotalMb",
+    "maxFiles",
+    "maxInlineChars",
+    "allowedWorkspaceRoots",
+    "remoteAllowedWorkspaceRoots",
+    "identityFile",
+    "strictHostKey",
+  ];
   await Promise.all(
     keys.map(async (k) => {
       try {
@@ -232,22 +309,29 @@ async function loadPluginSettings() {
       }
     }),
   );
+  // Enforce strictHostKey allowlist even if user previously persisted "no".
+  if (!["yes", "accept-new"].includes(String(state.settings.strictHostKey || "").toLowerCase())) {
+    state.settings.strictHostKey = "yes";
+  }
 }
 
 async function discoverHosts() {
   const merged = [];
-  const seen = new Set();
-  const activeSigs = new Set();
+  const seenKeys = new Set();
 
+  // OxideTerm v2.6.0 returns { nodeId, sessionId, connectionState } without host/user/port.
+  // Match online state strictly by savedConnectionId when provided; otherwise report "unknown".
+  const onlineBySavedId = new Map();
   if (canCallHost("sessions", "getActiveNodes")) {
     try {
-      const active = await callHost("sessions", "getActiveNodes", {});
+      const active = await callHost("sessions", "getActiveNodes", {}, 1500);
       const list = Array.isArray(active) ? active : active?.nodes || [];
       for (const n of list) {
-        const host = String(n.host || n.hostname || "").trim();
-        const user = String(n.username || n.user || "").trim();
-        const port = Number(n.port || 22);
-        if (host) activeSigs.add(`${user}@${host}:${port}`);
+        if (n && n.savedConnectionId) {
+          const st = String(n.connectionState || "").toLowerCase();
+          const isUp = st === "connected" || st === "online" || st === "ready";
+          onlineBySavedId.set(String(n.savedConnectionId), isUp ? "online" : "offline");
+        }
       }
     } catch {
       // ignore unavailable sessions API
@@ -256,25 +340,28 @@ async function discoverHosts() {
 
   if (canCallHost("connections", "getSaved")) {
     try {
-      const saved = await callHost("connections", "getSaved", {});
+      const saved = await callHost("connections", "getSaved", {}, 1500);
       const list = Array.isArray(saved) ? saved : saved?.connections || [];
       for (const c of list) {
         const host = String(c.host || c.hostname || "").trim();
         if (!host) continue;
         const user = String(c.username || c.user || "").trim();
         const port = Number(c.port || 22);
-        const sig = `${user}@${host}:${port}`;
-        if (seen.has(sig)) continue;
-        seen.add(sig);
+        const rawId = String(c.id || `${user}@${host}:${port}`);
+        const targetKey = `oxide:${rawId}`;
+        if (seenKeys.has(targetKey)) continue;
+        seenKeys.add(targetKey);
         merged.push({
-          id: `oxide:${c.id || sig}`,
+          id: targetKey,
+          targetKey,
+          rawId,
           name: String(c.name || host),
           host,
           user,
           port,
           group: String(c.group || "OxideTerm"),
           source: "oxideterm",
-          online: activeSigs.has(sig),
+          onlineState: onlineBySavedId.get(rawId) || "unknown",
         });
       }
     } catch (err) {
@@ -282,42 +369,48 @@ async function discoverHosts() {
     }
   }
 
+  // Keep SSH Config aliases distinct so ProxyJump / IdentityFile policies are preserved.
   for (const h of parseSshConfigHosts()) {
-    const sig = `${h.user}@${h.host}:${h.port}`;
-    if (seen.has(sig)) continue;
-    seen.add(sig);
-    h.online = activeSigs.has(sig);
+    if (seenKeys.has(h.targetKey)) continue;
+    seenKeys.add(h.targetKey);
     merged.push(h);
   }
 
   if (state.manualHost.host) {
-    const sig = `${state.manualHost.user}@${state.manualHost.host}:${state.manualHost.port || 22}`;
-    if (!seen.has(sig)) {
+    const manualObj = {
+      source: "manual",
+      host: state.manualHost.host,
+      user: state.manualHost.user,
+      port: Number(state.manualHost.port || 22),
+    };
+    const tk = makeTargetKey(manualObj);
+    if (tk && !seenKeys.has(tk)) {
+      seenKeys.add(tk);
       merged.unshift({
-        id: `manual:${sig}`,
+        id: tk,
+        targetKey: tk,
         name: state.manualHost.host,
-        host: state.manualHost.host,
-        user: state.manualHost.user,
-        port: Number(state.manualHost.port || 22),
+        ...manualObj,
         group: "手动",
-        source: "manual",
-        online: activeSigs.has(sig),
+        onlineState: "unknown",
       });
     }
   }
 
   state.hosts = merged;
   if (!state.hosts.some((h) => h.id === state.selectedHostId)) {
-    const preferOnline = state.hosts.find((h) => h.online) || state.hosts[0];
-    state.selectedHostId = preferOnline ? preferOnline.id : "";
+    state.selectedHostId = state.hosts[0]?.id || "";
   }
 }
 
 async function refreshLocalConvs() {
   state.registry = loadRegistry();
+  const host = state.getSelectedHost();
+  const targetKey = makeTargetKey(host);
   try {
     const { server, conversations } = await listLocalConversations({
       includeArchived: state.opts.includeArchived,
+      targetKey,
     });
     state.localConvs = conversations;
     state.localError = "";
@@ -327,73 +420,96 @@ async function refreshLocalConvs() {
     addLog(`已读取本机 Antigravity 会话 ${conversations.length} 个（${server.source}）`);
   } catch (err) {
     state.localConvs = [];
-    state.localError = err.message;
+    state.localError = sanitizeErrorMessage(err.message);
     addLog(`读取本机会话失败：${err.message}`);
   }
 }
 
-function updateProgress(pct, label) {
+function updateProgress(opToken, pct, label) {
+  if (!activeOp || activeOp.token !== opToken || activeOp.cancelled) return;
   state.progressValue = Math.max(5, Math.min(100, Number(pct || 10)));
   if (label) {
-    state.progressLabel = label;
+    state.progressLabel = sanitizeErrorMessage(label, 120);
     setNotice("info", label);
   }
   publishUI();
 }
 
-/**
- * Starts a background operation immediately without blocking OxideTerm's 5s sendEvent timeout.
- */
 function startBusy(action, label, fn, toastStart = "") {
   if (state.busy) return;
+  const controller = new AbortController();
+  const op = { token: Symbol("op"), controller, child: null, cancelled: false };
+  activeOp = op;
+
   state.busy = true;
   state.busyAction = action;
   state.progressValue = 15;
-  state.progressLabel = label;
+  state.progressLabel = sanitizeErrorMessage(label, 120);
   setNotice("info", label);
   publishUI();
   if (toastStart) safeNotify("AGY 会话互传", toastStart, "info");
 
+  const extra = {
+    signal: controller.signal,
+    onChild: (child) => {
+      if (op.cancelled) {
+        try {
+          child.kill();
+        } catch {
+          // ignore
+        }
+      } else {
+        op.child = child;
+      }
+    },
+  };
+  const onProgress = (pct, text) => updateProgress(op.token, pct, text);
+
   Promise.resolve()
-    .then(() => fn(updateProgress))
+    .then(() => fn(onProgress, extra, () => op.cancelled))
     .catch((err) => {
+      if (op.cancelled) return;
       appendDiagError(`action:${action}`, err);
       setNotice("error", "操作失败", err.message);
       addLog(`[错误] ${err.message}`);
       safeNotify("AGY 会话互传", err.message, "error");
     })
     .finally(() => {
-      state.busy = false;
-      state.busyAction = "";
-      state.progressValue = 0;
-      state.progressLabel = "";
+      if (activeOp === op) activeOp = null;
+      if (!op.cancelled) {
+        state.busy = false;
+        state.busyAction = "";
+        state.progressValue = 0;
+        state.progressLabel = "";
+      }
       state.registry = loadRegistry();
       publishUI();
     });
 }
 
-async function doProbe() {
+async function doProbe(_onProgress, extra, isCancelled) {
   const host = state.getSelectedHost();
   if (!host) throw new Error("请先选择或手动填写一台 SSH 主机。");
   state.probeState = "busy";
   publishUI();
   try {
-    const res = await probeRemote(host, state.settings);
+    const res = await probeRemote(host, state.settings, extra);
+    if (isCancelled && isCancelled()) return;
     state.probeState = "ok";
     const msg = `${res.tag} · 端口 ${res.port} · 会话 ${res.conv_count} 个${res.version ? ` · v${res.version}` : ""}`;
-    setNotice("success", `远端已连接：${host.name}`, msg);
+    setNotice("success", `远端探测成功：${host.name}`, msg);
     addLog(`[探测成功] ${host.name}: ${msg}`);
-    safeNotify("远端连接正常", `${host.name} (${res.conv_count} 个会话)`, "success");
+    safeNotify("远端探测成功", `${host.name} (${res.conv_count} 个会话)`, "success");
     if (!state.remoteLoaded) {
-      await doRefreshRemote({ silent: true });
+      await doRefreshRemote({ silent: true }, extra, isCancelled);
     }
   } catch (err) {
-    state.probeState = "error";
+    if (!(isCancelled && isCancelled())) state.probeState = "error";
     throw err;
   }
 }
 
-async function doRefreshRemote(opts = {}) {
+async function doRefreshRemote(opts = {}, extra = {}, isCancelled = () => false) {
   const host = state.getSelectedHost();
   if (!host) throw new Error("请先选择一台 SSH 主机。");
   const seq = ++state.remoteFetchSeq;
@@ -403,9 +519,9 @@ async function doRefreshRemote(opts = {}) {
       host,
       { includeArchived: state.opts.includeArchived },
       state.settings,
+      extra,
     );
-    // Discard stale responses if host changed while fetching
-    if (seq !== state.remoteFetchSeq || state.selectedHostId !== hostId) return;
+    if (isCancelled() || seq !== state.remoteFetchSeq || state.selectedHostId !== hostId) return;
     state.remoteConvs = conversations;
     state.remoteLoaded = true;
     state.remoteError = "";
@@ -418,8 +534,8 @@ async function doRefreshRemote(opts = {}) {
     }
     addLog(`已读取远端会话 ${conversations.length} 个（${host.name}）`);
   } catch (err) {
-    if (seq !== state.remoteFetchSeq || state.selectedHostId !== hostId) return;
-    state.remoteError = err.message;
+    if (isCancelled() || seq !== state.remoteFetchSeq || state.selectedHostId !== hostId) return;
+    state.remoteError = sanitizeErrorMessage(err.message);
     state.probeState = "error";
     if (!opts.silent) throw err;
   }
@@ -427,7 +543,7 @@ async function doRefreshRemote(opts = {}) {
 
 function maybeAutoLoadRemote() {
   if (state.remoteLoaded || state.busy || !state.getSelectedHost()) return;
-  startBusy("refresh_remote", "正在自动读取远端会话...", () => doRefreshRemote({ silent: false }));
+  startBusy("refresh_remote", "正在自动读取远端会话...", (_p, extra, isC) => doRefreshRemote({ silent: false }, extra, isC));
 }
 
 function unwrapSelectValue(val) {
@@ -439,6 +555,10 @@ async function handleUiEvent(ev) {
   const p = ev.payload || {};
   const { controlId, type, value } = p;
 
+  if (controlId === "btn_cancel_op" && type === "click") {
+    cancelActiveOperation();
+    return { handled: true };
+  }
   if (controlId === "panel_open_tab" && type === "click") {
     if (canCallHost("ui", "openTab")) {
       callHost("ui", "openTab", { tabId: TAB_ID }, 1500).catch(() => {});
@@ -450,8 +570,10 @@ async function handleUiEvent(ev) {
     return { handled: true };
   }
   if (controlId === "panel_refresh" && type === "click") {
-    startBusy("refresh_local", "正在刷新主机与本机会话...", async () => {
+    clearHostScopedState();
+    startBusy("refresh_local", "正在刷新主机与本机会话...", async (_p, _e, isC) => {
       await discoverHosts();
+      if (isC()) return;
       await refreshLocalConvs();
       setNotice("success", "刷新完成", `${state.hosts.length} 台主机 · ${state.localConvs.length} 个本机会话`);
     });
@@ -459,15 +581,14 @@ async function handleUiEvent(ev) {
   }
   if ((controlId === "host_select" || controlId === "panel_host") && type === "change") {
     state.selectedHostId = String(unwrapSelectValue(value) || "");
-    state.probeState = "idle";
-    state.remoteFetchSeq += 1;
-    state.remoteConvs = [];
-    state.remoteLoaded = false;
-    state.remoteError = "";
+    clearHostScopedState();
     publishUI();
-    if (state.activeView === "pull" && state.getSelectedHost()) {
-      startBusy("refresh_remote", "正在自动读取远端会话...", () => doRefreshRemote());
-    }
+    startBusy("refresh_local", "正在刷新绑定关系...", async (_p, extra, isC) => {
+      await refreshLocalConvs();
+      if (!isC() && state.activeView === "pull" && state.getSelectedHost()) {
+        await doRefreshRemote({ silent: false }, extra, isC);
+      }
+    });
     return { handled: true };
   }
   if (controlId === "active_view" && type === "change") {
@@ -484,7 +605,7 @@ async function handleUiEvent(ev) {
     return { handled: true };
   }
 
-  // Lag-free text inputs (update memory without re-rendering full form per keystroke)
+  // Lag-free text inputs
   if (type === "input") {
     if (controlId === "local_search") {
       state.localSearch = String(value || "");
@@ -516,15 +637,17 @@ async function handleUiEvent(ev) {
     }
   }
 
-  // Selection changes on tables
   if (type === "change") {
     if (controlId === "local_conv_table") {
       state.selectedLocalId = String(value || "");
+      state.sendSummaryMd = "";
       publishUI();
       return { handled: true };
     }
     if (controlId === "remote_conv_table") {
       state.selectedRemoteId = String(value || "");
+      state.pullSummaryMd = "";
+      state.pendingHandover = null;
       publishUI();
       return { handled: true };
     }
@@ -533,26 +656,37 @@ async function handleUiEvent(ev) {
       publishUI();
       return { handled: true };
     }
-
     if (controlId === "opt_transfer_mode_send" || controlId === "opt_transfer_mode_pull") {
-      const m = String(unwrapSelectValue(value) || "native");
-      state.opts.transferMode = ["native", "handover_full", "handover_summary"].includes(m) ? m : "native";
+      const m = String(unwrapSelectValue(value) || "handover_summary");
+      if (m === "native" && !state.nativeSupported) {
+        state.opts.transferMode = "handover_summary";
+        setNotice("warning", "原生模式不可用", state.nativeUnsupportedReason);
+      } else {
+        state.opts.transferMode = ["native", "handover_full", "handover_summary"].includes(m) ? m : "handover_summary";
+      }
       state.opts.fullMode = state.opts.transferMode === "handover_full";
+      state.sendSummaryMd = "";
+      state.pullSummaryMd = "";
+      state.pendingHandover = null;
       publishUI();
       return { handled: true };
     }
 
-    // Checkboxes
     const boolMap = {
       opt_artifacts: () => (state.opts.includeArtifacts = Boolean(value)),
+      opt_artifacts_pull: () => (state.opts.includeArtifacts = Boolean(value)),
       opt_uploads: () => (state.opts.includeUploads = Boolean(value)),
+      opt_uploads_pull: () => (state.opts.includeUploads = Boolean(value)),
+      opt_raw_transcript: () => (state.opts.includeRawTranscript = Boolean(value)),
+      opt_raw_transcript_pull: () => (state.opts.includeRawTranscript = Boolean(value)),
       opt_ws_docs: () => (state.opts.includeWorkspaceDocs = Boolean(value)),
       opt_ws_docs_pull: () => (state.opts.includeWorkspaceDocs = Boolean(value)),
+      opt_allow_overwrite: () => (state.opts.allowOverwrite = Boolean(value)),
+      opt_allow_overwrite_pull: () => (state.opts.allowOverwrite = Boolean(value)),
       opt_auto_prompt: () => (state.opts.autoPrompt = Boolean(value)),
       opt_add_prefix: () => (state.opts.addPrefix = Boolean(value)),
       opt_pull_native_prefix: () => (state.opts.pullAddNativePrefix = Boolean(value)),
       opt_pull_incr: () => (state.opts.pullIncrementalOnly = Boolean(value)),
-      opt_pull_create: () => (state.opts.pullCreateLocal = Boolean(value)),
       opt_pull_prefix: () => (state.opts.pullAddMergedPrefix = Boolean(value)),
       opt_pull_mirror: () => (state.opts.pullMirrorToOriginBrain = Boolean(value)),
     };
@@ -568,109 +702,124 @@ async function handleUiEvent(ev) {
     }
   }
 
-  // Buttons (all async work runs via startBusy so sendEvent returns in <20ms)
   if (type === "click") {
     if (controlId === "btn_probe") {
       startBusy("probe", "正在探测远端 Antigravity 服务...", doProbe, "正在探测远端...");
     } else if (controlId === "btn_reload_hosts") {
+      clearHostScopedState();
       startBusy("refresh_local", "正在重新发现 SSH 主机...", async () => {
         await discoverHosts();
-        setNotice("success", `已发现 ${state.hosts.length} 台主机`);
+        await refreshLocalConvs();
+        setNotice("success", `已发现 ${state.hosts.length} 台主机（旧列表与预检已清空）`);
       });
     } else if (controlId === "btn_apply_manual") {
       if (!state.manualHost.host) {
         setNotice("warning", "请填写主机地址或 IP");
         publishUI();
       } else {
-        startBusy("refresh_local", "正在应用手动主机...", async () => {
+        clearHostScopedState();
+        startBusy("refresh_local", "正在应用手动主机...", async (_p, extra, isC) => {
           await discoverHosts();
-          const sig = `${state.manualHost.user}@${state.manualHost.host}:${state.manualHost.port || 22}`;
-          const hit = state.hosts.find((h) => h.id === `manual:${sig}` || `${h.user}@${h.host}:${h.port}` === sig);
+          const tk = makeTargetKey({ source: "manual", host: state.manualHost.host, user: state.manualHost.user, port: state.manualHost.port || 22 });
+          const hit = state.hosts.find((h) => h.id === tk);
           if (hit) state.selectedHostId = hit.id;
-          state.probeState = "idle";
-          state.remoteFetchSeq += 1;
-          state.remoteConvs = [];
-          state.remoteLoaded = false;
-          state.remoteError = "";
+          await refreshLocalConvs();
           setNotice("success", `已切换目标主机：${state.manualHost.host}`);
-          if (state.activeView === "pull" && state.getSelectedHost()) {
-            await doRefreshRemote({ silent: false });
+          if (!isC() && state.activeView === "pull" && state.getSelectedHost()) {
+            await doRefreshRemote({ silent: false }, extra, isC);
           }
         });
       }
     } else if (controlId === "btn_refresh_local") {
+      state.sendSummaryMd = "";
       startBusy("refresh_local", "正在刷新本机会话...", async () => {
         await refreshLocalConvs();
         setNotice("success", `本机共 ${state.localConvs.length} 个会话`);
       });
     } else if (controlId === "btn_preview_local") {
       const conv = state.localConvs.find((c) => c.id === state.selectedLocalId);
+      const host = state.getSelectedHost();
       if (!conv) return { handled: true };
-      const mode = state.opts.transferMode || "native";
-      startBusy("preview", "正在生成打包预览...", async (onProgress) => {
-        onProgress(35, `正在备份/统计「${conv.title}」...`);
+      const mode = state.opts.transferMode;
+      startBusy("preview", "正在生成发送清单预览...", async (onProgress, _e, isC) => {
+        onProgress(35, `正在统计「${conv.title}」...`);
+        const hostLabel = host ? (host.source === "ssh-config" ? host.alias : `${host.user ? host.user + "@" : ""}${host.host}:${host.port}`) : "未选择";
         if (mode === "native") {
           const pack = await buildNativeBundleFile(conv, {
             ...state.opts,
             maxFileMb: state.settings.maxFileMb,
+            maxTotalMb: state.settings.maxTotalMb,
+            maxFiles: state.settings.maxFiles,
+            allowedWorkspaceRoots: state.settings.allowedWorkspaceRoots,
           });
           try {
+            if (isC()) return;
             const mf = pack.manifest;
+            const shown = mf.file_list.slice(0, 25).map((f) => `- \`${f.arc}\` (${formatBytes(f.size)})`).join("\n");
+            const more = mf.file_list.length > 25 ? `\n- …其余 ${mf.file_list.length - 25} 个文件` : "";
             state.sendSummaryMd =
-              `**原生完整对话打包预览（未发送）**\n` +
+              `**原生完整对话发送预览（未发送）**\n` +
+              `- 目标主机：\`${hostLabel}\`（新建独立 OpenSSH 连接）\n` +
               `- 标题：${mf.display_title || mf.title}\n` +
-              `- 压缩包大小：\`${formatBytes(pack.bundleSize)}\`（SQLite DB \`${formatBytes(mf.db_size)}\`，${mf.step_count} steps）\n` +
-              `- brain 文件：${mf.brain_file_count} 个 · 工作区文档：${mf.doc_count} 个\n` +
-              `- 含摘要索引：${mf.has_summary ? "是" : "否"} · 含注解标题：${mf.has_annotation ? "是" : "否"}\n` +
-              (pack.warnings.length ? `- 提醒：${pack.warnings.join("；")}\n` : "");
-            setNotice("info", "原生打包预览完成");
+              `- 总计：${mf.file_count} 个文件 · 展开 \`${formatBytes(mf.total_bytes)}\` · 压缩包 \`${formatBytes(pack.bundleSize)}\`\n` +
+              `- 数据库：\`${formatBytes(mf.db_size)}\`（${mf.step_count} steps）\n` +
+              (pack.warnings.length ? `- 提醒：${pack.warnings.join("；")}\n` : "") +
+              `\n**最终文件清单：**\n${shown}${more}\n`;
+            setNotice("info", "原生发送预览完成");
           } finally {
             fs.rmSync(pack.tmpDir, { recursive: true, force: true });
           }
         } else {
-          const { gzBuf, manifest, warnings } = buildConversationBundle(conv, {
+          const { gzBuf, manifest: mf, warnings } = buildConversationBundle(conv, {
             ...state.opts,
             fullMode: mode === "handover_full",
             model: state.settings.model,
             maxFileMb: state.settings.maxFileMb,
+            maxTotalMb: state.settings.maxTotalMb,
+            maxFiles: state.settings.maxFiles,
             maxInlineChars: state.settings.maxInlineChars,
+            allowedWorkspaceRoots: state.settings.allowedWorkspaceRoots,
           });
+          if (isC()) return;
+          const shown = mf.file_list.slice(0, 25).map((f) => `- \`${f.arc}\` (${formatBytes(f.size)})`).join("\n");
+          const more = mf.file_list.length > 25 ? `\n- …其余 ${mf.file_list.length - 25} 个文件` : "";
           state.sendSummaryMd =
-            `**交接续聊打包预览（${manifest.full_mode ? "完整日志附件" : "精简摘要"}，未发送）**\n` +
-            `- 标题：${manifest.remote_title}\n` +
-            `- 压缩包大小：\`${formatBytes(gzBuf.length)}\`\n` +
-            `- 用户轮次：${manifest.turn_count} · 附件/文档：${manifest.artifact_count}\n` +
-            `- 对话字符数：${manifest.history_chars}\n` +
-            (manifest.inline_truncated ? "- 提示：首条消息内联末尾最新对话，完整内容见包内 Markdown 与 JSONL\n" : "") +
-            (warnings.length ? `- 提醒：${warnings.join("；")}\n` : "");
+            `**交接续聊发送预览（未发送，${mf.full_mode ? "完整日志" : "精简摘要"}）**\n` +
+            `- 目标主机：\`${hostLabel}\`（新建独立 OpenSSH 连接）\n` +
+            `- 标题：${mf.remote_title}\n` +
+            `- 总计：${mf.file_count} 个文件 · 展开 \`${formatBytes(mf.total_payload_bytes)}\` · 压缩包 \`${formatBytes(gzBuf.length)}\`\n` +
+            `- 用户轮次：${mf.turn_count} · 原始 JSONL：${mf.include_raw_transcript ? "包含" : "不含"}\n` +
+            (warnings.length ? `- 提醒：${warnings.join("；")}\n` : "") +
+            `\n**最终文件清单：**\n${shown}${more}\n`;
           setNotice("info", "打包预览完成");
         }
-      }, "正在预览打包...");
+      }, "正在预览发送清单...");
     } else if (controlId === "btn_send_conv") {
       const conv = state.localConvs.find((c) => c.id === state.selectedLocalId);
       if (!conv) return { handled: true };
-      const mode = state.opts.transferMode || "native";
+      const mode = state.opts.transferMode;
       startBusy(
         "send",
         `发送中：${conv.title}`,
-        async (onProgress) => {
+        async (onProgress, extra, isC) => {
           if (mode === "native") {
-            const res = await sendNativeConversationRemote(conv, state.getSelectedHost(), state.opts, state.settings, addLog, onProgress);
-            state.sendSummaryMd =
-              `**原生完整对话发送成功**\n` +
-              `- 会话标题：${res.remote_title}（\`${res.remote_conversation_id}\`）\n` +
-              `- 原生步骤：${res.step_count} steps · brain ${res.brain_files_copied} 文件 · 文档 ${res.workspace_docs_copied} 个\n` +
-              `- 传输大小：\`${formatBytes(res.bundleSize)}\`\n` +
-              `- 远端备份目录：\`${res.backup_dir}\`\n` +
-              `- 工作区文档目录：\`${res.remote_dir}/workspace_docs\`\n` +
-              (res.remapped_project ? "- 跨系统映射：远端不存在原项目 ID，已归入 `outside-of-project` 确保列表可见\n" : "") +
-              (res.ls_alive ? "\n> **提示**：远端 Antigravity 服务正在运行，请**完全重启远端 Antigravity / 重连 SSH 窗口**后在左侧列表查看完整对话与时间线。\n" : "") +
-              (res.warnings?.length ? `- 提醒：${res.warnings.join("；")}\n` : "");
+            const res = await sendNativeConversationRemote(conv, state.getSelectedHost(), state.opts, state.settings, addLog, onProgress, extra);
+            if (isC()) return;
+            state.sendSummaryMd = res.staged_only
+              ? `**原生包已安全暂存远端（未修改运行中数据）**\n` +
+                `- 原因：${res.stage_reason}\n` +
+                `- 会话标题：${res.remote_title}（\`${res.remote_conversation_id}\`）\n` +
+                `- 暂存目录：\`${res.stage_dir}\`\n` +
+                `- 离线应用脚本：\`${res.apply_script}\`\n` +
+                `\n请先完全退出远端 Antigravity 与 \`language_server\`，再执行 \`python3 ${res.apply_script}\` 完成校验、备份与安全应用（同步映射将在应用完成后更新）。`
+              : `**原生完整对话已安全写入远端**\n` +
+                `- 会话标题：${res.remote_title}（\`${res.remote_conversation_id}\`）\n` +
+                `- 备份目录：\`${res.backup_dir}\`\n` +
+                (res.remapped_project ? "- 跨系统映射：已归入 `outside-of-project`\n" : "");
             onProgress(92, "正在刷新会话列表...");
             await refreshLocalConvs();
-            await doRefreshRemote({ silent: true });
-            setNotice("success", "发送完成（原生完整对话）", "重启远端 Antigravity 后显示完整历史");
-            safeNotify("发送成功", `${res.remote_title} (${res.step_count} steps)`, "success");
+            setNotice(res.staged_only ? "warning" : "success", res.staged_only ? "远端正在运行，已安全暂存" : "发送完成（原生完整对话）");
+            safeNotify("发送结果", res.staged_only ? "已暂存远端，正式数据未动" : `${res.remote_title} 已写入`, res.staged_only ? "info" : "success");
           } else {
             const res = await sendConversationRemote(
               conv,
@@ -679,21 +828,23 @@ async function handleUiEvent(ev) {
               state.settings,
               addLog,
               onProgress,
+              extra,
             );
+            if (isC()) return;
             state.sendSummaryMd =
               `**发送成功（交接新建模式）**\n` +
               `- 远端会话标题：${res.remote_title}\n` +
               `- 远端会话 ID：\`${res.remote_conversation_id}\`\n` +
               `- 远端文件目录：\`${res.remote_dir}\`\n` +
-              `- 传输大小：\`${formatBytes(res.bundleSize)}\`（提取 ${res.extracted_files} 个文件）\n` +
+              `- 传输大小：\`${formatBytes(res.bundleSize)}\`（${res.extracted_files} 个文件）\n` +
               (res.warnings?.length ? `- 提醒：${res.warnings.join("；")}\n` : "");
             if (res.handover_prompt) {
-              const copied = await copyToClipboard(res.handover_prompt);
-              state.sendSummaryMd += copied ? "\n已将交接提示词复制到剪贴板。" : "\n请打开远端会话并粘贴交接提示词。";
+              state.lastDeltaText = res.handover_prompt;
+              state.sendSummaryMd += "\n已关闭自动发送交接消息；如需手动粘贴，可点击拉回页「复制增量」或直接查看远端文件。";
             }
             onProgress(92, "正在刷新会话列表...");
             await refreshLocalConvs();
-            await doRefreshRemote({ silent: true });
+            await doRefreshRemote({ silent: true }, extra, isC);
             setNotice("success", "发送完成", `ID: ${String(res.remote_conversation_id).slice(0, 8)}`);
             safeNotify("发送成功", `${res.remote_title} 已创建`, "success");
           }
@@ -701,24 +852,51 @@ async function handleUiEvent(ev) {
         `正在发送「${conv.title}」...`,
       );
     } else if (controlId === "btn_refresh_remote") {
-      startBusy("refresh_remote", "正在读取远端会话列表...", doRefreshRemote, "正在读取远端会话...");
+      state.remoteConvs = [];
+      state.remoteLoaded = false;
+      state.selectedRemoteId = "";
+      state.pullSummaryMd = "";
+      state.pendingHandover = null;
+      startBusy("refresh_remote", "正在读取远端会话列表...", (_p, extra, isC) => doRefreshRemote({ silent: false }, extra, isC), "正在读取远端会话...");
+    } else if (controlId === "btn_confirm_link") {
+      const rc = state.remoteConvs.find((c) => c.id === state.selectedRemoteId);
+      const host = state.getSelectedHost();
+      if (rc && host && rc.candidate_win_id) {
+        recordMapping({
+          winId: rc.candidate_win_id,
+          remoteId: rc.id,
+          title: rc.candidate_win_title || rc.title,
+          host,
+          confirmed: true,
+        });
+        rc.matched_win_id = rc.candidate_win_id;
+        rc.matched_win_title = rc.candidate_win_title;
+        rc.match_type = "精确关联";
+        rc.candidate_win_id = "";
+        rc.candidate_win_title = "";
+        rc.candidate_type = "";
+        state.registry = loadRegistry();
+        addLog(`已手动确认绑定：${host.name} :: ${rc.id.slice(0, 8)} ↔ ${rc.matched_win_id.slice(0, 8)}`);
+        setNotice("success", "已确认绑定主机与完整会话 ID");
+        publishUI();
+      }
     } else if (controlId === "btn_dry_run_pull") {
       const rc = state.remoteConvs.find((c) => c.id === state.selectedRemoteId);
       if (!rc) return { handled: true };
-      const mode = state.opts.transferMode || "native";
+      const mode = state.opts.transferMode;
       startBusy(
         "dryrun",
         mode === "native" ? `预检中：${rc.title}` : `预检增量：${rc.title}`,
-        async () => {
+        async (_p, extra, isC) => {
           if (mode === "native") {
-            const info = await dryRunPullNativeRemote(rc, state.getSelectedHost(), state.opts, state.settings);
+            const info = await dryRunPullNativeRemote(rc, state.getSelectedHost(), state.opts, state.settings, extra);
+            if (isC()) return;
             state.pullSummaryMd =
               `**原生完整对话预检（未修改本机）**\n` +
               `- 标题：${info.title}（\`${info.conversation_id}\`）\n` +
               `- SQLite 数据库：\`${formatBytes(info.db_size)}\`（${info.step_count} steps）\n` +
               `- brain 目录：${info.brain_file_count} 文件（\`${formatBytes(info.brain_size)}\`）\n` +
-              `- 工作区修改文档：${info.doc_count} 个\n` +
-              `- 含摘要索引：${info.has_summary ? "是" : "否"} · 含注解标题：${info.has_annotation ? "是" : "否"}\n` +
+              `- 总计展开：\`${formatBytes(info.total_bytes || 0)}\` · 文档 ${info.doc_count} 个\n` +
               (info.warnings?.length ? `- 提醒：${info.warnings.join("；")}\n` : "");
             setNotice("info", "原生预检完成", `${info.step_count} steps · DB ${formatBytes(info.db_size)}`);
           } else {
@@ -727,13 +905,14 @@ async function handleUiEvent(ev) {
               state.getSelectedHost(),
               { ...state.opts, fullMode: mode === "handover_full" },
               state.settings,
+              extra,
             );
+            if (isC()) return;
             state.pullSummaryMd =
-              `**增量预检结果（${info.full_mode ? "完整日志附件" : "精简摘要"}，未修改本机）**\n` +
-              `- 日志源：\`${info.source_log || "transcript.jsonl"}\`\n` +
+              `**增量预检结果（${info.full_mode ? "完整日志" : "精简摘要"}，未修改本机）**\n` +
               `- 新增对话轮次：${info.delta_turns}（总计 ${info.full_turns} 轮，step ≤ ${info.remote_max_step}）\n` +
-              `- 新增 Markdown 字符数：${info.delta_chars || 0}（全部 ${info.full_chars || 0}）\n` +
-              `- 可拉回附件/生成文档：${info.doc_count} 个\n` +
+              `- 附件/文档：${info.doc_count} 个（${formatBytes(info.total_doc_bytes || 0)}）\n` +
+              `- 原始 transcript.jsonl：${info.include_raw_transcript ? "包含" : "不含"}\n` +
               (info.warnings?.length ? `- 提醒：${info.warnings.join("；")}\n` : "");
             setNotice("info", "增量预检完成", `新增 ${info.delta_turns} 轮 · 文档 ${info.doc_count} 个`);
           }
@@ -743,62 +922,80 @@ async function handleUiEvent(ev) {
     } else if (controlId === "btn_pull_merge") {
       const rc = state.remoteConvs.find((c) => c.id === state.selectedRemoteId);
       if (!rc) return { handled: true };
-      const mode = state.opts.transferMode || "native";
+      const mode = state.opts.transferMode;
+      state.pendingHandover = null;
       startBusy(
         "pull",
         `拉回中：${rc.title}`,
-        async (onProgress) => {
+        async (onProgress, extra, isC) => {
           if (mode === "native") {
-            const res = await pullNativeConversationRemote(rc, state.getSelectedHost(), state.opts, state.settings, addLog, onProgress);
-            state.pullSummaryMd =
-              `**原生完整对话拉回完成**\n` +
-              `- 会话标题：${res.title}（\`${res.conversation_id}\`）\n` +
-              `- 原生步骤：${res.step_count} steps · brain ${res.brain_files_copied} 文件 · 文档 ${res.doc_count} 个\n` +
-              `- 传输大小：\`${formatBytes(res.bundle_size)}\`\n` +
-              `- 本机备份目录：\`${res.backup_dir}\`\n` +
-              (res.docs_dir ? `- 工作区文档目录：\`${res.docs_dir}\`\n` : "") +
-              (res.remapped_project ? "- 跨系统映射：本机不存在原项目 ID，已归入 `outside-of-project` 确保左侧可见\n" : "") +
-              (res.db_deferred
-                ? `\n> **注意**：本机原会话 \`.db\` 正在被运行中的 Antigravity 占用。请先**完全退出 Antigravity（含托盘）**，双击运行 \`${res.reapply_cmd}\`，再重新打开 Antigravity。\n`
-                : `\n> **最后一步**：请**完全退出并重新打开 Antigravity**（确保后台服务重启），即可在左侧列表打开并看到全部历史对话气泡、工具调用与右侧圆点时间线。\n> 若退出时旧缓存覆盖了索引，可双击运行 \`${res.reapply_cmd}\` 一键恢复。\n`) +
-              (res.warnings?.length ? `- 提醒：${res.warnings.join("；")}\n` : "");
+            const res = await pullNativeConversationRemote(rc, state.getSelectedHost(), state.opts, state.settings, addLog, onProgress, extra);
+            if (isC()) return;
+            state.pullSummaryMd = res.staged_only
+              ? `**原生完整对话已安全暂存（正式数据未动）**\n` +
+                `- 原因：${res.stage_reason}\n` +
+                `- 会话标题：${res.remote_title || res.title}（\`${res.conversation_id}\`）\n` +
+                `- 校验结果：${res.step_count} steps · brain ${res.brain_files_staged} 文件（已校验通过）\n` +
+                `- 暂存目录：\`${res.stage_dir}\`\n` +
+                (res.docs_dir ? `- 工作区文档：\`${res.docs_dir}\`\n` : "") +
+                `\n> **安全应用步骤**：请先**完全退出本机 Antigravity（含系统托盘）**，然后双击运行 \`${res.reapply_cmd}\`（脚本会再次核对进程已退出、数据库完整性、ID 一致性，备份所有将被覆盖的文件并在出错时回滚），完成后再打开 Antigravity。`
+              : `**原生完整对话已安全写入本机**\n` +
+                `- 会话标题：${res.title}（\`${res.conversation_id}\`）\n` +
+                `- 原生步骤：${res.step_count} steps · brain ${res.brain_files_copied} 文件 · 文档 ${res.doc_count} 个\n` +
+                `- 备份目录：\`${res.backup_dir}\`\n` +
+                (res.docs_dir ? `- 工作区文档：\`${res.docs_dir}\`\n` : "") +
+                (res.remapped_project ? "- 跨系统映射：已归入 `outside-of-project`\n" : "");
             onProgress(95, "正在刷新本机会话列表...");
             await refreshLocalConvs();
             setNotice(
-              res.db_deferred ? "warning" : "success",
-              res.db_deferred ? "拉回文件已就绪，待退出客户端后应用" : "拉回完成（原生完整对话）",
-              res.db_deferred ? `运行 ${path.basename(res.reapply_cmd)}` : "完全重启 Antigravity 后显示完整对话",
+              res.staged_only ? "warning" : "success",
+              res.staged_only ? "已安全暂存，正式数据未动" : "原生会话已写入本机",
+              res.staged_only ? "退出 Antigravity 后运行离线脚本应用" : "现在可重新打开 Antigravity 查看",
             );
-            safeNotify("拉回完成", `${res.title} (${res.step_count} steps)`, res.db_deferred ? "info" : "success");
+            safeNotify("拉回结果", res.staged_only ? "已暂存，等待退出客户端后应用" : `${res.title} 已写入`, res.staged_only ? "info" : "success");
           } else {
-            const res = await pullAndMergeRemote(
+            const res = await prepareHandoverPullRemote(
               rc,
               state.getSelectedHost(),
               { ...state.opts, fullMode: mode === "handover_full" },
               state.settings,
               addLog,
               onProgress,
+              extra,
             );
+            if (isC()) return;
+            state.pendingHandover = res.pending_handover;
             state.lastDeltaText = res.clipboard_delta || "";
-            const copied = state.lastDeltaText ? await copyToClipboard(state.lastDeltaText) : false;
             state.pullSummaryMd =
-              `**拉回合并完成（${res.full_mode ? "完整日志附件" : "精简摘要"}）**\n` +
-              `- 新增轮次：${res.delta_turns} · 同步文档：${res.doc_count} 个\n` +
-              `- 合并记录：\`${res.merged_history_path}\`\n` +
-              `- 远端完整 Markdown：\`${res.remote_full_history_path}\`\n` +
-              (res.remote_transcript_full_path ? `- 远端完整原始 JSONL：\`${res.remote_transcript_full_path}\`\n` : "") +
-              `- 同步文档目录：\`${res.docs_dir}\`\n` +
-              (res.origin_brain_docs_dir ? `- 原会话镜像目录：\`${res.origin_brain_docs_dir}\`\n` : "") +
-              (res.new_local_id ? `- 已新建本机合并会话：${res.new_local_title}（\`${res.new_local_id.slice(0, 8)}\`）\n` : "") +
-              (copied ? "\n已将增量摘要复制到剪贴板。" : "");
-            onProgress(95, "正在刷新本机会话列表...");
-            await refreshLocalConvs();
-            setNotice("success", "拉回完成", `新增 ${res.delta_turns} 轮 · 文档 ${res.doc_count} 个`);
-            safeNotify("拉回完成", `${res.delta_turns} 轮增量 · ${res.doc_count} 个文档`, "success");
+              `**已接收并校验完成（尚未提交给模型，也未修改剪贴板）**\n` +
+              `- 新增轮次：${res.pending_handover.delta_turns} · 附件/文档：${res.pending_handover.doc_count} 个\n` +
+              `- 合并记录：\`${res.pending_handover.merged_history_path}\`\n` +
+              `- 同步文档目录：\`${res.pending_handover.docs_dir}\`\n` +
+              (res.pending_handover.origin_brain_docs_dir ? `- 已绑定原会话镜像：\`${res.pending_handover.origin_brain_docs_dir}\`\n` : "") +
+              (res.pending_handover.warnings?.length ? `- 提醒：${res.pending_handover.warnings.join("；")}\n` : "") +
+              `\n请查看下方预览，确认后再点 **「确认创建续聊并发送」**；如需手动粘贴请点 **「复制增量」**。`;
+            setNotice("info", "接收校验完成，等待确认提交给模型");
+            safeNotify("接收完成", "请预览后确认是否提交给模型", "info");
           }
         },
         `正在拉回「${rc.title}」...`,
       );
+    } else if (controlId === "btn_confirm_handover") {
+      const pending = state.pendingHandover;
+      if (!pending) return { handled: true };
+      startBusy("commit_handover", "正在创建本机续聊并提交...", async (_p, _e, isC) => {
+        const res = await commitPendingHandover(pending);
+        if (isC()) return;
+        state.pendingHandover = null;
+        state.pullSummaryMd += `\n\n**已确认并创建本机续聊**：${res.new_local_title}（\`${res.new_local_id.slice(0, 8)}\`）`;
+        await refreshLocalConvs();
+        setNotice("success", "已创建续聊并更新同步进度");
+        safeNotify("提交完成", res.new_local_title, "success");
+      });
+    } else if (controlId === "btn_cancel_handover") {
+      state.pendingHandover = null;
+      setNotice("info", "已取消提交给模型，本地下载的合并文件已保留");
+      publishUI();
     } else if (controlId === "btn_copy_delta") {
       if (state.lastDeltaText) {
         const ok = await copyToClipboard(state.lastDeltaText);
@@ -813,7 +1010,7 @@ async function handleUiEvent(ev) {
       if (state.selectedMappingId) {
         state.registry = deleteMapping(state.selectedMappingId);
         state.selectedMappingId = "";
-        setNotice("success", "已移除关联记录");
+        setNotice("success", "已移除绑定记录");
         publishUI();
       }
     }
@@ -846,19 +1043,15 @@ async function handleRequest(envelope) {
       allowedHostApis = new Set(Array.isArray(perms) ? perms : []);
       await loadPluginSettings();
       await discoverHosts();
+      if (!state.nativeSupported) {
+        setNotice("warning", "原生完整迁移已禁用", state.nativeUnsupportedReason);
+      }
       publishUI();
       writeFrame({ type: "runtimeReady" });
       respondOk(requestId, { activated: true });
-      // Populate local (and online remote) conversations right after activation so activate stays <100ms.
+      // Load local conversations post-activation only; never auto-connect SSH on unknown status.
       refreshLocalConvs()
-        .then(async () => {
-          publishUI();
-          const host = state.getSelectedHost();
-          if (host && host.online && !state.remoteLoaded && !state.busy) {
-            await doRefreshRemote({ silent: true });
-            publishUI();
-          }
-        })
+        .then(() => publishUI())
         .catch(() => {});
       break;
     }
@@ -880,6 +1073,7 @@ async function handleRequest(envelope) {
       break;
     case "deactivate":
     case "kill":
+      cancelActiveOperation("插件已停用，正在终止传输并清理临时文件");
       stopping = true;
       process.stdout.write(
         `${JSON.stringify({
@@ -907,7 +1101,8 @@ readline
       return;
     }
     handleRequest(envelope).catch((err) => {
-      process.stderr.write(`AGY Session Sync error: ${err.message}\n`);
+      appendDiagError("handleRequest", err);
+      process.stderr.write(`AGY Session Sync error: ${sanitizeErrorMessage(err.message)}\n`);
       const reqId = envelope?.payload?.requestId;
       if (reqId) respondError(reqId, "internal_error", err.message);
     });
