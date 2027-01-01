@@ -64,14 +64,31 @@
 
 ## 安装方式
 
-### 从 GitHub Release 安装（推荐）
-1. 在 Release 页面 Assets 下载对应平台的 ZIP 安装包（如 `agy-session-sync-1.3.0-x86_64-pc-windows-msvc.zip`）。
-2. 在 OxideTerm 打开 **插件管理器 → 已安装 → 本地导入插件**，选择该 ZIP。
-3. 启用 **AGY 会话互传** 并批准请求的最小权限。
+### 方式一：解压放入插件目录（当前 OxideTerm `2.6.0` 推荐）
 
-### 本地手动安装
-- **Windows**：复制到 `%APPDATA%\OxideTerm\plugins\com.agy.session-sync`（入口 `bin/plugin.cmd`）
-- **macOS / Linux（未实测声明）**：需将 `runtime.entry` 改为 `bin/plugin` 并 `chmod +x bin/plugin`
+> **注意**：OxideTerm `2.6.0`（及核对时的上游 `main`）的「本地导入插件」按钮存在自锁 bug，导入 ZIP 会一直卡在 `正在安装 AGY 会话互传`（详见下方[已知问题与解决办法](#已知问题本地导入插件卡在正在安装-agy-会话互传)）。请先改用目录放入方式安装：
+
+1. 在 [GitHub Release](https://github.com/Sufun123/agy-session-sync/releases) 页面的 **Assets** 下载对应平台的 ZIP 安装包（如 `agy-session-sync-1.3.0-x86_64-pc-windows-msvc.zip`）。
+2. 完全关闭 **OxideTerm**。
+3. 将 ZIP **解压**到 OxideTerm 实际扫描的插件目录下的 `com.agy.session-sync` 子文件夹（可在插件管理器点击 **「打开目录」** 确认真实路径）：
+   - **Windows**：`%APPDATA%\OxideTerm\plugins\com.agy.session-sync\`（入口 `bin/plugin.cmd`；界面空状态提示写的是 `~/.oxideterm/plugins/`，但 Windows 实际读取的是 `settings.json` 同级的 `%APPDATA%\OxideTerm\plugins\`）
+   - **macOS / Linux（未实测声明）**：对应配置目录下的 `plugins/com.agy.session-sync/`，需将 `runtime.entry` 改为 `bin/plugin` 并 `chmod +x bin/plugin`
+   - 确保 `plugin.json` **直接**位于 `com.agy.session-sync\` 根目录，不要多套一层文件夹。
+4. 重新启动 OxideTerm，打开 **插件管理器 → 已安装**，完成权限授权并启用 **AGY 会话互传**。
+
+### 方式二：插件市场 / URL 安装（不受本地导入 bug 影响）
+
+若插件已收录至市场或通过 URL 安装，`process_native_plugin_install_queue` 在通过门禁检查后才标记 `active_install`（`mark_package_install`），没有下方「本地导入插件」的自锁问题。
+
+### 已知问题：「本地导入插件」卡在 `正在安装 AGY 会话互传`
+
+- **现象**：在 OxideTerm `2.6.0`（Windows）点击 **插件管理器 → 本地导入插件** 选择正式 ZIP 并确认后，界面一直停留在转圈 **`正在安装 AGY 会话互传`**，`%APPDATA%\OxideTerm\plugins\` 目录始终为空，日志中无解压报错。
+- **原因（OxideTerm 宿主 bug，非插件包损坏）**：已核对 `AnalyseDeCircuit/oxideterm` `v2.6.0` 与 `main` 源码：
+  1. `confirm_native_plugin_local_install`（`crates/app/oxideterm-gpui-app/src/workspace/plugin_manager/operations.rs`）**先**将 `manager.active_install` 设为 `Some(...)`；
+  2. 紧接着调用 `start_local_package_install`（`crates/plugin/oxideterm-gpui-plugins/src/plugin_entity/install.rs`），该函数第一行检查 `self.manager_operation_in_flight()`；
+  3. 而 `manager_operation_in_flight()`（`crates/plugin/oxideterm-gpui-plugins/src/plugin_entity.rs`）包含 `self.manager_state.active_install.is_some()`，把刚置位的状态误判为「已有操作在执行」，直接返回 `false`，安装线程根本未启动；
+  4. 外层仅写了 `debug_assert!(started, ...)`，Release 版本编译掉了断言，因此不会报错，界面永久停留在转圈状态。
+- **解决办法**：完全关闭 OxideTerm 解除转圈状态，按上方「**方式一：解压放入插件目录**」手动解压 ZIP 到 `%APPDATA%\OxideTerm\plugins\com.agy.session-sync\` 后重新打开 OxideTerm，即可正常授权、启用与卸载。待 OxideTerm 上游修复该顺序问题后，即可恢复使用「本地导入插件」。
 
 ---
 

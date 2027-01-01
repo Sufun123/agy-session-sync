@@ -54,7 +54,35 @@ Rendered natively via OxideTerm's GPUI engine with zero third-party npm dependen
 
 ---
 
-## Installation & Verification
+## Installation
+
+### Option 1: Extract into the plugins directory (recommended on OxideTerm `2.6.0`)
+
+> **Note**: OxideTerm `2.6.0` (and upstream `main` at the time of checking) has a self-lock bug in **Import local plugin** that leaves the UI spinning on `Installing AGY 会话互传` forever (see [Known issue](#known-issue-import-local-plugin-hangs-on-installing) below). Use manual directory extraction instead:
+
+1. Download the platform ZIP from [GitHub Releases](https://github.com/Sufun123/agy-session-sync/releases) **Assets** (e.g., `agy-session-sync-1.3.0-x86_64-pc-windows-msvc.zip`).
+2. Fully close **OxideTerm**.
+3. **Extract** the ZIP into the `com.agy.session-sync` subfolder inside OxideTerm's active plugins directory (you can click **Open Directory** in Plugin Manager to confirm the exact path):
+   - **Windows**: `%APPDATA%\OxideTerm\plugins\com.agy.session-sync\` (entry: `bin/plugin.cmd`; note that OxideTerm's empty-state placeholder displays `~/.oxideterm/plugins/`, whereas Windows actually scans `%APPDATA%\OxideTerm\plugins\` next to `settings.json`).
+   - **macOS / Linux (untested)**: `plugins/com.agy.session-sync/` under your config directory; change `runtime.entry` to `bin/plugin` and run `chmod +x bin/plugin`.
+   - Ensure `plugin.json` sits directly at the root of `com.agy.session-sync\` (no extra nested folder).
+4. Reopen OxideTerm, open **Plugin Manager → Installed**, authorize the requested capabilities, and enable **AGY 会话互传**.
+
+### Option 2: Marketplace / URL install (not affected by the local-import bug)
+
+`process_native_plugin_install_queue` calls `start_package_install` **before** setting `active_install` (via `mark_package_install` inside the gate), so it does not trigger the local-import self-lock below.
+
+### Known Issue: "Import local plugin" hangs on "Installing"
+
+- **Symptom**: On OxideTerm `2.6.0` (Windows), confirming a valid ZIP via **Plugin Manager → Import local plugin** leaves the spinner stuck on `正在安装 AGY 会话互传` indefinitely, while `%APPDATA%\OxideTerm\plugins\` remains empty with no extraction error in `oxideterm-native.log`.
+- **Root cause (OxideTerm host bug, not a corrupted package)**: Verified against `AnalyseDeCircuit/oxideterm` `v2.6.0` and `main`:
+  1. `confirm_native_plugin_local_install` (`crates/app/oxideterm-gpui-app/src/workspace/plugin_manager/operations.rs`) sets `manager.active_install = Some(...)` **before** calling `start_local_package_install`.
+  2. `start_local_package_install` (`crates/plugin/oxideterm-gpui-plugins/src/plugin_entity/install.rs`) immediately checks `self.manager_operation_in_flight()`.
+  3. `manager_operation_in_flight()` (`crates/plugin/oxideterm-gpui-plugins/src/plugin_entity.rs`) includes `self.manager_state.active_install.is_some()`, mistakes the just-set flag for an already-running operation, and returns `false` without spawning the installer task.
+  4. The caller only checks `debug_assert!(started, ...)`, which is compiled out in Release builds, so no error is shown and the spinner never clears.
+- **Workaround**: Close OxideTerm completely to clear the stuck state, follow **Option 1** above to extract the ZIP into `%APPDATA%\OxideTerm\plugins\com.agy.session-sync\`, and relaunch OxideTerm to authorize, enable, and uninstall normally.
+
+## Development & Packaging
 
 ```bash
 npm run check
@@ -62,8 +90,6 @@ npm test
 npm run package:win
 npm run package:unix
 ```
-
-Download platform packages from GitHub Releases Assets (e.g., `agy-session-sync-1.3.0-x86_64-pc-windows-msvc.zip`) and import via **Plugin Manager → Installed → Import local plugin**.
 
 ---
 
